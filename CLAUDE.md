@@ -1,0 +1,190 @@
+# OpenSwissknife
+
+Menu bar app for macOS 14+ (Swift 6, SwiftUI inside AppKit panels). It combines a drop field for dragged files (OpenShelf-style tools), a clipboard history popup (Clipbara-style), and a notch with today's calendar, reminders and a Pomodoro timer (boring.notch-style). Open source under GPL-3.0, without an Apple Developer account.
+
+- **Spec:** `../FEATURES.md`, one level above the repo and not part of it. Read it before adding or changing features. Some ideas were deliberately dropped: iCloud sync, auto-paste, HUD replacement, auto-scheduling.
+- **Design:** Figma file `O2EHE0StYfZM5x6HUfHpTA` (Section `1:2`), with screens for Light and Dark mode.
+
+## Build and run
+
+Xcode is **not** installed. Only the Command Line Tools are, so everything goes through SwiftPM.
+
+```bash
+make run       # debug build, starts in the terminal
+make install   # release build → sign → /Applications, restarts the app
+make cert      # once per machine: self-signed signing identity
+```
+
+- Build products go to `~/Library/Caches/OpenSwissknife/build` (`--scratch-path`). The repo lives in a SynologyDrive folder, so never put `.build/` or other large artifacts inside it.
+- Quick compile check:
+  ```bash
+  swift build --scratch-path "$HOME/Library/Caches/OpenSwissknife/build"
+  ```
+- There's no test target yet. To verify, build, run `make install`, and read the debug log (see below).
+
+## Layout
+
+```
+Sources/OpenSwissknife/
+  App/        Main (entry, .accessory), AppDelegate (slim status menu, hotkeys, timebox ↔ Pomodoro wiring),
+              Settings (@Observable, UserDefaults, login item, FieldKey, disabled drop-field tools, shortcuts,
+              notch close delay, AppInfo with repo URL + ready-to-go AI prompt),
+              SettingsView (settings window: Look/accent, Shortcuts recorder, Notch, timeboxes, "Advanced"
+              tool switches, "Make it yours" PromptBox), HotKey (Carbon, Shortcut, KeyboardLayout lookup)
+  Onboarding/ IntroEffects (IntroPhase/IntroLayout, IntroStage tiles + wordmark, AuroraBackground, StaggerText,
+              .rise, DimWindow), OnboardingView (7 pages), OnboardingController (intro sequence + haptics,
+              replayIntro, FirstSteps tracking)
+  Shared/     Theme (colours, Accent, spacing/radii, GlassBackground, Format), Components (Tile, SwitchRow, pill buttons,
+              Haptics, GlassWindow, ToolIcon/ToolGlyph, .hoverLift/HoverTracker, PermissionRow,
+              PomodoroSettingsView), Toast (result capsule + Outcome), Log (os.Logger)
+  Calendar/   CalendarService (EventKit → AgendaItem/TodoItem, all-day events, TimeboxState + actions), PomodoroTimer
+  Notch/      NotchController (states, pages, window vs. fixed canvas, hover/click/swipe), NotchView
+              (NotchMetrics, NotchShape, focus page + overview tiles)
+  Clipboard/  ClipboardStore + ShelfStore + Thumbnails, ClipboardPanelController (keyboard), ClipboardView
+  DropField/  DropActions (FileKind, DraggedFiles, MainAction, ToolGroup/DropTool catalogue, OutputFormat,
+              FieldItem/FieldContent), DropFieldController (drag detection, panel, hit testing, expansion),
+              DropFieldView (FieldLayout geometry, feathered glass, tiles), ToolRunner (dispatch, background
+              runs, DocumentPrinter), Processing (ImageIO/Vision/PDFKit/AVFoundation/CLI work, OutputPath),
+              ToolWindows (choice, colour, metadata, image editor)
+Resources/Info.plist   __VERSION__ is replaced by build-app.sh
+scripts/               build-app.sh, create-signing-cert.sh, install.sh, ci-import-cert.sh
+.github/workflows/     release.yml (tag v* → universal build → GitHub release)
+```
+
+## Hard rules
+
+### Energy
+
+Energy use is a core goal. Don't add timers that tick.
+- **Calendar:** reload only on `EKEventStoreChanged`, `NSCalendarDayChanged` and when the user opens the notch. Timeboxes: one scheduled wake-up for the next block start/end (`updateTimebox`), never a tick.
+- **Pomodoro:** one timer per phase end, never a per-second tick. The UI counts down via `TimelineView`, and only while it's visible.
+- **Clipboard:** polling `changeCount` (0.5 s, tolerance 0.25) is the single allowed poll.
+- **Drop field:** checks the modifier keys only while a file drag is running.
+- **Notch:** the global scroll monitor exists only while the notch is hovered or open.
+- **Animations** run only while visible. The onboarding's `AuroraBackground` runs at max. 20 fps and pauses when its window is inactive or "Reduce motion" is on.
+
+### Permissions
+
+The app asks only for Calendar and Reminders. Don't add anything that needs Accessibility, Input Monitoring or Screen Recording.
+- Global monitors are fine for mouse events only.
+- The hotkey uses Carbon `RegisterEventHotKey`. It registers a **key code**, i.e. a physical key, so the code for "Y" is looked up in the current layout (`KeyboardLayout.keyCode(for:)`; on QWERTZ it's the key US keyboards call Z) and re-registered when the input source changes. Never hard-code `kVK_ANSI_*` for letters: on a German keyboard that silently grabbed ⌘⇧Z (Redo).
+- Enter only copies to the clipboard. There's no simulated ⌘V.
+
+### First launch and onboarding
+
+- On first launch (`Settings.onboardingDone == false`), **no system dialog appears on its own**. `CalendarService.start(prompt: false)` only reads the status, and the onboarding asks for access with context.
+- **Intro** (Arc-style mechanics, the app's own motif), about 6 s, all inside the onboarding window:
+  1. `DimWindow` darkens the desktop (click-through, menu bar stays free). The window has no chrome yet.
+  2. `folded`: a small stack of the three tool tiles fades in. No pulsing.
+  3. `fanned`: they swing out around a pivot below the stack, like a pocket knife.
+  4. `row` → `snapped`: they line up and snap into one block (outer corners 26, inner corners 10). The glass shows in the gaps.
+  5. `wordmark`: "OpenSwissknife" + tagline, white (it sits on the dimmed desktop).
+  6. `revealed`: the glass grows from the block to the window, and the tiles fly into the welcome cards' icons via `matchedGeometryEffect` (namespace in the environment, `introMatch`). Chrome comes back, the dim fades, the window drops to `.normal`.
+- **Geometry:** `IntroLayout` holds fixed positions, so tiles, glass and mask agree. Tiles are positioned by `HStack` spacing (layout), never by `.offset`, otherwise the matched geometry starts from the wrong place. The glass is *sized*, not masked; only pure SwiftUI content is masked.
+- **Headline:** the letter-by-letter `StaggerText` only runs for the welcome headline right after the intro (`OnboardingModel.staggerHeadline`). Everything else fades in with `.rise` (a plain opacity fade, no movement), and pages cross-fade.
+- **Haptics:** soft on appear, tap on unfold, thud on snap, soft on wordmark and reveal.
+- **Timing:** the sequence lives in `OnboardingController.playIntroSequence`. It ends when the window closes (Task cancellation).
+- **Replay:** `OnboardingController.replayIntro()` replays it in the open window (or opens one). Reachable from the welcome page and the settings (the menu bar menu is kept to the essentials: clipboard, shelf, settings, quit). `.rise` and `StaggerText` reset when `active` turns false, which is what makes a replay work.
+- **Reduce motion:** no intro, the window opens directly.
+- **Done:** closing the window counts as done. "Tour" in the settings replays everything.
+- **Try-it-out step:** notch, clipboard and drop field report through `onOpen` / `onShow` to `FirstSteps`.
+- **Activation:** `NSApp.activate()` is cooperative since macOS 14, so it may be refused when the app is launched in the background. `GlassWindow.present()` therefore also calls `orderFrontRegardless()`.
+- **Pages:** welcome → privacy ("Your data stays on your Mac.", comes before any permission is asked) → permissions → timebox calendar → first steps → extras → open source.
+- **Repo link:** `AppInfo.repoURL` = https://github.com/freundlocke/OpenSwissknife (also in `README.md` and `scripts/install.sh`). The AI prompt (`AppInfo.aiPrompt`, shown in onboarding and Settings → Make it yours) builds the link from it.
+
+### Panels
+
+The panels are non-activating `NSPanel`s, so the previous app stays frontmost and a later ⌘V lands there.
+- **Clipboard:** slides up from below the screen edge (window frame animation, 0.34 s, ease-out curve), slides out down in 0.16 s. A `generation` counter keeps a late hide from ordering out a new show.
+- **Notch** (boring.notch-style): states `closed` → `hovered` (swells a little + trackpad tick) → `open` (click or two-finger swipe down). Closes `Settings.notchCloseDelay` after the pointer left (default 0.5 s), or on a swipe up over the menu-bar strip (it lands on `hovered` when the pointer still rests on the notch, in one smooth motion). Closed/hovered it's a black `NotchShape`; open, the whole shape (menu-bar strip included) is frosted `NotchGlass` (blur + tint clipped to the outline – no Liquid Glass here, it can't follow the concave ears) with a soft shadow drawn only *outside* the outline.
+  - **Window vs. canvas:** the SwiftUI view is a fixed-size canvas (`NotchMetrics.canvasSize`) inside a plain container view; the window only reveals the part the state needs and the canvas is re-positioned so it never moves on screen. Never let a window resize change the SwiftUI layout: in the same transaction as an animated state change it made the notch grow from the top-left corner. The window grows *before* an opening animation and shrinks ~0.65 s *after* a closing one (the closing spring needs ~0.6 s), so it never blocks clicks it doesn't need. Size the window against the real `panel.frame`, never the old state: a hover arriving while the shape still shrinks from `open` once snapped the window small and clipped the glass mid-animation. A `closed → hovered` within 0.6 s of a close uses the calm closing spring, not the bouncy hover one.
+  - **Top edge:** the window pokes `overhang` (2 pt) above the screen (`constrainFrameRect` is overridden), so hover/click/swipe work with the pointer pressed against the top edge. Scrolls there can also go to the menu bar, so a global scroll monitor (mouse events, no permission) runs while hovered/open.
+  - **Hover** tracks only the outline (+ the 4 pt catch strip below a closed notch), via `NotchHostingView.hoverRect` in screen coordinates – not the shadow margin.
+  - **Pages:** with a timebox running (or just ended) it opens on `focus` (big timebox tile with time left, progress, ✓ · +15 · →, plus the Pomodoro); a horizontal two-finger swipe switches to `overview`. Without a timebox there's only the overview. → (Move) offers "Later today" (next free gap ≥ 30 min from now, until 22:00) or "Tomorrow" (around the same time); `CalendarService.moveTimebox` + `freeSlot` (busy, timed events only, 5-minute steps). A running block ends now and only its remaining time moves.
+  - **Wings:** while a timebox or Pomodoro runs (`NotchModel.activity`, followed via `withObservationTracking`, no polling), the closed notch grows a `wing` on each side: colour tile with the phase symbol left, progress ring + minutes left right ("Done?" after a block ended). Redraws once a minute via `TimelineView(.everyMinute)`.
+  - **Tiles act:** Today → Reminders app (circle ticks a reminder off, the timer button on hover starts a timebox for it), agenda event → shown in Calendar (`ical://ekevent/…`), Now → Calendar, Pomodoro → the whole tile starts/pauses. Opening an app closes the notch. Notch tiles use `.hoverLift(subtle: true)`.
+  - Sizes and springs: `NotchMetrics`.
+- **Drop field:** appears under the cursor while a file is dragged with ⌃ or ⇧ held (`FieldKey`, default "either", stored under the old key `ringModifier`). ⌥ is out because Finder uses it for "copy". Layout (`FieldLayout`, shared by drawing and hit testing, flipped coordinates): a 2×2 grid (Shelf, AirDrop, Path, ZIP/Unzip) around a centre circle that cancels (the cursor starts there), plus a narrow › strip. Dragging near the strip widens the panel first, then the advanced tiles fly in (columns of three, one column block per group). Only tools that fit the dragged files show up (`DropTool.applies`), and each can be switched off in Settings → Advanced (`Settings.disabledTools` stores the *off* ones, so new tools start on). The glass edge is feathered (blurred mask over a plain blur, so no Liquid Glass). The `NSHostingView` is pinned with constraints: with autoresizing it grows on the panel's first resize and shows only part of the content.
+- **Drop-field tools:** results are written next to the original as "name (suffix).ext" (`OutputPath`, Downloads if the folder is read-only); originals are never touched. Heavy work runs in `Task.detached` via `ToolRunner.background`, behind a "Working …" toast; the `Outcome` toast reveals the files in Finder on click. Clipboard results (OCR, QR) are written on the main thread by the toast. Annotate/Pages open in Preview, Trim in QuickTime Player. WebP shows up only if ImageIO can write it (`OutputFormat.writableImageTypes`). Vision models load slowly the first time, so the first OCR/redact can take several seconds.
+- **Clipboard behaviour:** ⌘⇧Y (or the recorded shortcut) always opens on History; the shelf shortcut (Settings → Shortcuts, off by default) opens on Shelf. A click, Enter or ⌘1–9 copies and closes. The Shelf tab shows a count badge. Copied images and image files fill their card (`Thumbnails`, ImageIO off the main thread). In the cards' `LazyHStack` each card has exactly one identity (its id): an extra `.id(index)` made the lazy stack show stale cards (same text everywhere, missing ⌘ numbers).
+- **Shortcuts:** `Shortcut` = key code + Carbon modifiers, recorded in Settings with a local key monitor. While recording, `settings.recordingShortcut` unregisters the global hotkeys so an existing combo records instead of firing.
+- **Hover lift** (`.hoverLift()`): clipboard cards and notch tiles. It uses its own tracking area (`HoverTracker`, `.activeAlways`), because SwiftUI's `onHover` stays silent in panels of an inactive app. The shadow is drawn only outside the tile (the tiles are translucent). The clipboard's scroll view has `scrollClipDisabled()` so lifted cards aren't cut off.
+- **⌘ badges:** holding ⌘ alone while the clipboard is open shows "⌘1…⌘9" on the cards (a `flagsChanged` local monitor). Opened via ⌘⇧Y, ⇧ is still down, so they wait until only ⌘ is left.
+
+### Swift 6 strict concurrency
+
+The build must stay free of warnings.
+- **AppKit callbacks** (monitors, Timer, NotificationCenter): use `MainActor.assumeIsolated { … }`.
+- **NSEvent isn't Sendable:** read the plain values (`keyCode`, modifier flags, characters) *before* `assumeIsolated` and pass those in. See `ClipboardPanelController.installKeyMonitor`.
+- **EventKit completion handlers** run on background queues. Map the data to `Sendable` snapshots right inside the handler (`ReminderSnapshot`), and mark every such closure **`@Sendable` explicitly**. Otherwise a closure written inside a `@MainActor` class inherits the main actor and Swift traps at runtime (`dispatch_assert_queue_fail`) – no compile error.
+
+### Window chrome
+
+`GlassWindow` (onboarding, settings) fills the whole window with glass, title bar included (`.ignoresSafeArea()`), and adds an empty unified toolbar. That makes the title bar 52 pt tall, so the window buttons sit inside the glass with an even inset. Content leaves `GlassWindow.chromeHeight` free at the top.
+
+### Signing
+
+- **Hardened runtime:** do **not** turn it on (`--options runtime`). It would require an extra entitlement for calendar access, and it's only needed for notarization, which this project doesn't use.
+- **Identity:** a stable self-signed identity `OpenSwissknife Self-Signed`, kept in its own keychain `~/Library/Keychains/openswissknife-signing.keychain-db`. Its password and the p12 are in `~/Library/Application Support/OpenSwissknife/signing/`. macOS ties the TCC permissions to the certificate hash, so they survive updates.
+- **Secrets:** never commit or print the p12, the passwords or any signing secrets.
+- **Privacy promise:** onboarding and README promise that nothing leaves the Mac. No network code at all (no URLSession, no update check, no analytics, no crash reporting, no downloaded models); every tool runs on device. A feature that would need the network breaks that promise: ask the owner first and update the privacy page and README.
+
+## Design language
+
+Reduced Swiss style:
+- **Tiles:** flat, rounded tiles (`.continuous` corners) with 6 pt gaps between them. No shadows, except the soft hover lift.
+- **Glass:** `GlassBackground`. On macOS 26+ it's Liquid Glass (`NSGlassEffectView`, light tint for legibility); on 14/15 a behind-window blur + tint + faint rim. Both are rendered by the compositor, so a still surface costs nothing. Don't put SwiftUI masks on it; size it or give it a `cornerRadius` instead. Where a custom outline or a soft edge is needed (notch, drop field), use `VisualEffectView` + `Theme.glassTint`, which can be masked.
+- **Dark mode selection:** a selected card/tab is `Theme.selection` (white 20 %), not an inverted white slab. Light mode stays inverted.
+
+All values come from `Theme`; don't hard-code colours or radii in views.
+- **Concentric corners:** outer radius = inner radius + the inset between them.
+  - Panels: inset 10, tile 16 → outer 26 (`radiusOuter`). Notch: inset 12 → bottom radius 28.
+  - Tabs inside a tile with 4 pt padding: 12 (`radiusSegment`).
+  - Blocks (agenda, pills): 10, so tiles that hold blocks use 6 pt padding on the block side.
+  - Tile padding 14.
+- **Calendar colours** come live from `EKCalendar.cgColor`, so never hard-code them.
+- **Timeboxes** are events in the calendar named "Timebox"; their colour is that calendar's colour. Started from the notch, an event links back to its reminder via `x-apple-reminderkit://REMCDReminder/<id>` in its URL, so ✓ ticks the reminder off too. `TimeboxState` is `.running` or `.ended` (offers ✓ · +15 for 15 min). A timebox starts the Pomodoro if `pomodoroFollowsTimebox` is on (default), and its end stops one it started.
+- **Accent colour:** `Theme.accent` / `Theme.accentColor`, read from the observable `Accent.shared` (default #007CE2, Settings → Look). Use it for highlights, done states, selection and switches; windows get it via `.modifier(AccentTint())`, panels via `.tint(Theme.accentColor)` inside their body (so a change shows live). Don't hard-code a green or blue accent.
+
+Fonts:
+- The app uses the system font.
+- The ABC Areal font from the Figma file is a trial licence and must not be bundled.
+- In Figma, `use_figma` can't load ABC Areal. To get text in, create it in Inter and assign the text style last.
+
+## Conventions
+
+- Everything is English: UI strings, code, comments, README and commit messages. (`../FEATURES.md` is the owner's spec and stays German.)
+- **Tone of UI strings:** casual, upbeat, young. Talk to the user directly, keep it short and add a wink, e.g. "Nothing here yet. Go copy something!", "Bye! (Quit)", "Nailed it! 🎉". Don't be cringe, and use emoji sparingly. This applies to onboarding, the menu, the notch, the clipboard and the settings.
+- **Shared UI building blocks** are in `Shared/Components.swift`: `Tile`, `SwitchRow` (switch flush right – always use it for toggles), `.pill` / `.pillProminent`, `DonePill`, `ToolIcon` / `ToolGlyph`, `.hoverLift()`, `PermissionRow`, `GlassWindow`. Use them instead of building new ones.
+- Keep comments short and explain *why*.
+- Keep the user's frontmost app and clipboard intact in tests. Back the clipboard up *before* (`LC_ALL=en_US.UTF-8 pbpaste > backup`) and restore it after with `pbcopy`. Drop-field tools like Copy, Path, Text (OCR) and Read QR write to it – and Vision can finish seconds later, so restore only once they're done.
+
+## Debugging
+
+```bash
+/usr/bin/log stream --level debug --predicate 'subsystem == "app.openswissknife"'
+```
+
+Use the full path: in zsh, `log` is a builtin. Categories are `app` (hotkey, debug hooks), `clipboard`, `calendar`, `notch` and `field` (see `Shared/Log.swift`). Failed drop-field tools log at error level, which `log show` does find. Debug messages aren't stored, so `log show` won't find them: stream while you test. Clipboard contents are logged as `.private`.
+
+To test the first launch again:
+
+```bash
+defaults delete app.openswissknife.OpenSwissknife onboardingDone && make install
+```
+
+`screencapture -x -R x,y,w,h file.png` works from the shell here (the main display is 1800 × 1169 pt, scaled). A timed series of captures is the way to check animations like the intro. To check window state, use `CGWindowListCopyWindowInfo` (layer, alpha, size). Computer-use tools can't target the app: it has no Dock icon.
+
+**Debug hooks** (opt-in, off by default) let you drive the UI without a mouse:
+
+```bash
+defaults write app.openswissknife.OpenSwissknife DebugHooks -bool YES   # then restart the app
+```
+
+Then post the distributed notification `app.openswissknife.debug` with a command string as object (a 3-line Swift script with `DistributedNotificationCenter.default().postNotificationName(…, deliverImmediately: true)` does it). Commands: `notch-open`, `notch-close`, `notch-close-hover` (close plus a stray hover 120 ms later, the swipe-up case), `timebox|running` / `timebox|ended` / `timebox|off` (pretend timebox for the focus page, nothing is written to the calendar), `clipboard`, `clipboard-cmd` (⌘ badges), `settings`, `onboarding|<page>` (opens the tour on a page, e.g. `onboarding|privacy`; `hide` closes it without the hello peek), `toast`, `field|collapsed-or-expanded|<tile id or cancel or ->|<path>|…`, `run|<tile id>|<path>|…` (runs a tool, e.g. `run|convert.png|/tmp/a.jpg`), `snap|<folder>` (PNG of every visible window via `cacheDisplay`, incl. full scroll content – works while the screen is locked), `render-clipboard|<file>` (cards via `ImageRenderer`) and `hide` (also closes the settings). Tile ids: `main.shelf`, `tool.resize`, `convert.heic` … `cacheDisplay` doesn't render the blur or blurred masks and can repeat lazy cards; `ImageRenderer` shows AppKit views as yellow placeholders. Turn the hooks off again with `defaults delete app.openswissknife.OpenSwissknife DebugHooks`.
+
+To check TCC decisions:
+
+```bash
+/usr/bin/log show --last 5m --predicate 'process == "tccd"' | grep -i openswissknife
+```
