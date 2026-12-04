@@ -2,7 +2,7 @@
 
 What changed in each version of OpenSwissknife. The newest is on top.
 
-## Unreleased
+## 1.1.0 – 4 Dec 2026
 
 ### Drop field
 - **Your layout:** pick what sits on the four big tiles in Settings → Drop field. Drag a function onto a tile, or one tile onto another to swap them. Besides Shelf, AirDrop, Path and ZIP, Copy, Move and Terminal can go up front too.
