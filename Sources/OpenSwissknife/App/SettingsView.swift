@@ -218,7 +218,14 @@ struct SettingsView: View {
                             .font(.system(size: 13))
                             .foregroundStyle(Theme.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
-                        Button("Open GitHub") { NSWorkspace.shared.open(AppInfo.repoURL) }.buttonStyle(.pill)
+                        Text("Still early days, so things can break now and then – keep backups of important files. Provided as is, without any warranty. Details in the README.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 8) {
+                            Button("Open GitHub") { NSWorkspace.shared.open(AppInfo.repoURL) }.buttonStyle(.pill)
+                            Button("Report a bug") { NSWorkspace.shared.open(AppInfo.repoURL.appendingPathComponent("issues")) }.buttonStyle(.pill)
+                        }
                     }
                 }
             }

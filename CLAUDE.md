@@ -127,6 +127,7 @@ The build must stay free of warnings.
 - **Hardened runtime:** do **not** turn it on (`--options runtime`). It would require an extra entitlement for calendar access, and it's only needed for notarization, which this project doesn't use.
 - **Identity:** a stable self-signed identity `OpenSwissknife Self-Signed`, kept in its own keychain `~/Library/Keychains/openswissknife-signing.keychain-db`. Its password and the p12 are in `~/Library/Application Support/OpenSwissknife/signing/`. macOS ties the TCC permissions to the certificate hash, so they survive updates.
 - **Secrets:** never commit or print the p12, the passwords or any signing secrets.
+- **Releases:** push a tag `vX.Y.Z` → `release.yml` builds a universal app signed with the repo secrets `SIGNING_P12` / `SIGNING_P12_PASSWORD` (set by the owner) and publishes `OpenSwissknife.zip`, which `scripts/install.sh` fetches via `releases/latest`. Never mark a release as pre-release: `latest` skips those and the install command breaks. The README carries the early-development warning and the disclaimer; Settings → About has a short version of both.
 - **Privacy promise:** onboarding and README promise that nothing leaves the Mac. No network code at all (no URLSession, no update check, no analytics, no crash reporting, no downloaded models); every tool runs on device. A feature that would need the network breaks that promise: ask the owner first and update the privacy page and README.
 
 ## Design language
