@@ -69,6 +69,68 @@ enum MainAction: CaseIterable {
     case shelf, airDrop, copyPath, zip
 }
 
+/// What can sit on the four big tiles around the centre circle: things that work for any
+/// file. Arranged in Settings → Drop field; the order is top left, top right, bottom left,
+/// bottom right.
+enum FieldSlot: String, CaseIterable, Identifiable, Sendable {
+    case shelf, airDrop, copyPath, zip, copy, move, terminal
+
+    var id: Self { self }
+
+    static let defaults: [FieldSlot] = [.shelf, .airDrop, .copyPath, .zip]
+
+    /// The Files tool behind a slot, so it isn't offered twice.
+    var tool: DropTool? {
+        switch self {
+        case .copy: .copy
+        case .move: .move
+        case .terminal: .terminal
+        default: nil
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .shelf: "Shelf"
+        case .airDrop: "AirDrop"
+        case .copyPath: "Path"
+        case .zip: "ZIP"
+        default: tool?.label ?? rawValue
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .shelf: "tray.and.arrow.down"
+        case .airDrop: "dot.radiowaves.left.and.right"
+        case .copyPath: "link"
+        case .zip: "doc.zipper"
+        default: tool?.symbol ?? "questionmark"
+        }
+    }
+
+    /// One line in Settings.
+    var detail: String {
+        switch self {
+        case .shelf: "Parks it for 24 hours."
+        case .airDrop: "Send it to a device nearby."
+        case .copyPath: "The file's path, on the clipboard."
+        case .zip: "Zips it – or unzips an archive."
+        default: tool?.detail ?? ""
+        }
+    }
+
+    func item(for files: DraggedFiles) -> FieldItem {
+        switch self {
+        case .shelf: FieldItem(action: .main(.shelf), label: title, symbol: symbol)
+        case .airDrop: FieldItem(action: .main(.airDrop), label: title, symbol: symbol)
+        case .copyPath: FieldItem(action: .main(.copyPath), label: title, symbol: symbol)
+        case .zip: FieldItem(action: .main(.zip), label: files.only(.archive) ? "Unzip" : "ZIP", symbol: symbol)
+        case .copy, .move, .terminal: FieldItem(action: .tool(tool ?? .copy), label: title, symbol: symbol)
+        }
+    }
+}
+
 // MARK: - Advanced tools
 
 enum ToolGroup: String, CaseIterable, Identifiable {
@@ -390,17 +452,14 @@ struct FieldContent: Equatable {
 
     @MainActor
     static func make(for files: DraggedFiles, settings: Settings) -> FieldContent {
-        let unzip = files.only(.archive)
-        let main = [
-            FieldItem(action: .main(.shelf), label: "Shelf", symbol: "tray.and.arrow.down"),
-            FieldItem(action: .main(.airDrop), label: "AirDrop", symbol: "dot.radiowaves.left.and.right"),
-            FieldItem(action: .main(.copyPath), label: "Path", symbol: "link"),
-            FieldItem(action: .main(.zip), label: unzip ? "Unzip" : "ZIP", symbol: "doc.zipper"),
-        ]
+        let slots = settings.fieldSlots
+        let main = slots.map { $0.item(for: files) }
+        // A Files tool on a big tile isn't offered again behind the ›.
+        let onTiles = Set(slots.compactMap(\.tool))
 
         func tools(_ group: ToolGroup) -> [FieldItem] {
             group.tools
-                .filter { !$0.isConverter && settings.isEnabled($0) && $0.applies(to: files) }
+                .filter { !$0.isConverter && !onTiles.contains($0) && settings.isEnabled($0) && $0.applies(to: files) }
                 .map { FieldItem(action: .tool($0), label: $0.label, symbol: $0.symbol) }
         }
 

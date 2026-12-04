@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var dropField: DropFieldController?
     private var hotKey: HotKey?
     private var shelfHotKey: HotKey?
+    private var notchHotKey: HotKey?
     /// The Pomodoro was started by a timebox, so the timebox's end stops it again.
     private var pomodoroFromTimebox = false
     private var onboarding: OnboardingController?
@@ -68,12 +69,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Clipboard (default ⌘⇧Y, Y looked up in the current layout) and, if recorded, the
-    /// shelf shortcut. Off while a new shortcut is being recorded in the settings.
+    /// shelf and notch shortcuts. Off while a new shortcut is being recorded in the settings.
     private func registerHotKeys() {
         hotKey?.unregister()
         shelfHotKey?.unregister()
+        notchHotKey?.unregister()
         hotKey = nil
         shelfHotKey = nil
+        notchHotKey = nil
         guard !settings.recordingShortcut else { return }
         let clipboardKey = settings.clipboardShortcut ?? .clipboardDefault
         hotKey = HotKey(keyCode: clipboardKey.keyCode, modifiers: clipboardKey.modifiers) { [weak self] in
@@ -82,6 +85,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let shelfKey = settings.shelfShortcut, shelfKey != clipboardKey {
             shelfHotKey = HotKey(keyCode: shelfKey.keyCode, modifiers: shelfKey.modifiers) { [weak self] in
                 self?.clipboardPanel?.toggleShelf()
+            }
+        }
+        if let notchKey = settings.notchShortcut, notchKey != clipboardKey, notchKey != settings.shelfShortcut {
+            notchHotKey = HotKey(keyCode: notchKey.keyCode, modifiers: notchKey.modifiers) { [weak self] in
+                self?.notch?.toggle()
             }
         }
     }
@@ -140,7 +148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "clipboard-cmd":
             clipboardPanel?.show()
             clipboardPanel?.debugCommandHeld(true)
-        case "settings": settingsWindow?.show()
+        case "settings": settingsWindow?.show(tab: parts.count > 1 ? SettingsTab.allCases.first { "\($0)" == parts[1] } : nil)
         case "onboarding" where parts.count >= 2:
             if let page = OnboardingPage.allCases.first(where: { "\($0)" == parts[1] }) { onboarding?.debugShow(page) }
         case "timebox" where parts.count >= 2:

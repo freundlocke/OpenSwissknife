@@ -207,8 +207,9 @@ private struct FieldGlass: View {
     }
 }
 
-/// A grid tile with the centre circle cut out of its inner corner.
-private struct MainTileShape: Shape {
+/// A grid tile with the centre circle cut out of its inner corner. Also drawn by the layout
+/// editor in Settings.
+struct MainTileShape: Shape {
     /// The tile's and the circle's position in field coordinates.
     let rect: CGRect
     let center: CGPoint

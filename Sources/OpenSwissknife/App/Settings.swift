@@ -80,6 +80,26 @@ final class Settings {
         didSet { defaults.set(onboardingDone, forKey: "onboardingDone") }
     }
 
+    /// The four big tiles of the drop field: top left, top right, bottom left, bottom right.
+    var fieldSlots: [FieldSlot] {
+        didSet { defaults.set(fieldSlots.map(\.rawValue), forKey: "fieldSlots") }
+    }
+
+    /// Puts `slot` on tile `index`. A slot that's already on another tile swaps places with
+    /// the one there; otherwise it replaces it.
+    func place(_ slot: FieldSlot, at index: Int) {
+        guard fieldSlots.indices.contains(index), fieldSlots[index] != slot else { return }
+        var slots = fieldSlots
+        if let from = slots.firstIndex(of: slot) { slots.swapAt(from, index) } else { slots[index] = slot }
+        fieldSlots = slots
+    }
+
+    /// Four different slots, or the defaults.
+    private static func validSlots(_ raw: [String]?) -> [FieldSlot] {
+        let slots = raw?.compactMap(FieldSlot.init(rawValue:)) ?? []
+        return slots.count == 4 && Set(slots).count == 4 ? slots : FieldSlot.defaults
+    }
+
     /// Seconds the open notch waits after the pointer left before it closes.
     var notchCloseDelay: Double {
         didSet { defaults.set(notchCloseDelay, forKey: "notchCloseDelay") }
@@ -108,6 +128,14 @@ final class Settings {
         }
     }
 
+    /// Opens and closes the notch from the keyboard. Off until the user records one.
+    var notchShortcut: Shortcut? {
+        didSet {
+            defaults.set(notchShortcut?.dictionary, forKey: "notchShortcut")
+            onShortcutsChange?()
+        }
+    }
+
     /// While a shortcut is being recorded the global ones are off, so pressing an
     /// existing combo records it instead of firing it.
     var recordingShortcut = false {
@@ -127,6 +155,8 @@ final class Settings {
         pomodoroFollowsTimebox = defaults.object(forKey: "pomodoroFollowsTimebox") as? Bool ?? true
         clipboardShortcut = Shortcut(dictionary: defaults.dictionary(forKey: "clipboardShortcut"))
         shelfShortcut = Shortcut(dictionary: defaults.dictionary(forKey: "shelfShortcut"))
+        notchShortcut = Shortcut(dictionary: defaults.dictionary(forKey: "notchShortcut"))
+        fieldSlots = Self.validSlots(defaults.stringArray(forKey: "fieldSlots"))
     }
 
     /// Login item via SMAppService. The system owns this state, so it is read live.

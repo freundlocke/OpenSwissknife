@@ -22,11 +22,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.replayIntro = replayIntro
     }
 
-    func show() {
+    /// `tab` opens a fresh window on that tab; nil keeps an open window as it is.
+    func show(tab: SettingsTab? = nil) {
+        if tab != nil { window?.close() }
         if window == nil {
             let window = GlassWindow(size: NSSize(width: 620, height: 700), title: "Settings") {
                 SettingsView(
-                    settings: settings, calendar: calendar, pomodoro: pomodoro,
+                    settings: settings, calendar: calendar, pomodoro: pomodoro, initialTab: tab ?? .general,
                     replayTour: { [weak self] in
                         self?.window?.close()
                         self?.replayTour()
@@ -57,6 +59,25 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 }
 
+/// The four tabs: one for the app as a whole, one per tool.
+enum SettingsTab: String, CaseIterable, Identifiable {
+    case general = "General"
+    case notch = "Notch"
+    case clipboard = "Clipboard"
+    case field = "Drop field"
+
+    var id: Self { self }
+
+    var tool: ToolIcon.Tool? {
+        switch self {
+        case .general: nil
+        case .notch: .notch
+        case .clipboard: .clipboard
+        case .field: .field
+        }
+    }
+}
+
 struct SettingsView: View {
     @Bindable var settings: Settings
     let calendar: CalendarService
@@ -64,178 +85,263 @@ struct SettingsView: View {
     let replayTour: () -> Void
     let replayIntro: () -> Void
 
+    @State private var tab: SettingsTab
     @State private var launchAtLogin = false
     @State private var copied = false
     @State private var timeboxFailed = false
+    @Namespace private var tabs
+
+    init(
+        settings: Settings, calendar: CalendarService, pomodoro: PomodoroTimer, initialTab: SettingsTab = .general,
+        replayTour: @escaping () -> Void, replayIntro: @escaping () -> Void
+    ) {
+        self.settings = settings
+        self.calendar = calendar
+        self.pomodoro = pomodoro
+        self.replayTour = replayTour
+        self.replayIntro = replayIntro
+        _tab = State(initialValue: initialTab)
+    }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Theme.gap) {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 14) {
                 Text("Settings")
                     .font(.system(size: 34, weight: .medium))
                     .tracking(-1)
-                    .padding(.bottom, 12)
-
-                section("General")
-                Tile {
-                    SwitchRow(title: "Launch at login", detail: "So everything's there when you need it.", isOn: $launchAtLogin)
-                }
-                Tile {
-                    HStack {
-                        label("Tour & intro", "Wanna see it all again? Or just the intro, for the vibes.")
-                        Spacer()
-                        Button("Intro", action: replayIntro).buttonStyle(.pill)
-                        Button("Tour", action: replayTour).buttonStyle(.pill)
-                    }
-                }
-
-                section("Look")
-                AccentTile()
-
-                section("Shortcuts")
-                Tile {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            label("Clipboard", "Opens your clipboard history from anywhere.")
-                            Spacer()
-                            ShortcutRecorder(shortcut: $settings.clipboardShortcut, fallback: .clipboardDefault, settings: settings)
-                        }
-                        HStack {
-                            label("Shelf", "Jumps straight to the files on your shelf.")
-                            Spacer()
-                            ShortcutRecorder(shortcut: $settings.shelfShortcut, fallback: nil, settings: settings)
-                        }
-                    }
-                }
-
-                section("Notch")
-                Tile {
-                    HStack {
-                        label("Close after", "How long the open notch waits once your pointer has left.")
-                        Spacer()
-                        Picker("", selection: $settings.notchCloseDelay) {
-                            ForEach(Settings.closeDelays, id: \.self) { Text(Self.seconds($0)).tag($0) }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(width: 230)
-                    }
-                }
-
-                section("Calendar, Reminders & Timeboxes")
-                PermissionRow(
-                    symbol: "calendar", title: "Calendar", detail: "Your events, in your calendar colors",
-                    status: calendar.eventStatus, settingsAnchor: "Privacy_Calendars"
-                ) { Task { await calendar.requestEventAccess() } }
-                PermissionRow(
-                    symbol: "checklist", title: "Reminders", detail: "Due to-dos to tick off",
-                    status: calendar.reminderStatus, settingsAnchor: "Privacy_Reminders"
-                ) { Task { await calendar.requestReminderAccess() } }
-                Tile {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("How timeboxes work").font(.system(size: 14, weight: .medium))
-                        Text("A timebox is a date with yourself: an event in your “Timebox” calendar. Start one right in the notch – hover a reminder under Today and hit the timer – or plan blocks in Calendar, also on your iPhone. While one runs, the notch opens on a focus view with the time left, ✓ and +15. Swipe sideways with two fingers for everything else.")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                Tile {
-                    HStack {
-                        label("Timebox calendar", timeboxFailed
-                              ? "Didn't work – create it in Calendar and name it “Timebox”."
-                              : "Its color is the color of your timeboxes.")
-                        Spacer()
-                        if calendar.hasTimeboxCalendar {
-                            DonePill(text: "All set")
-                        } else {
-                            Button("Create") { timeboxFailed = !calendar.createTimeboxCalendar() }
-                                .buttonStyle(.pill)
-                                .disabled(!calendar.hasEventAccess)
-                        }
-                    }
-                }
-
-                section("Pomodoro")
-                PomodoroSettingsView(pomodoro: pomodoro)
-                Tile {
-                    SwitchRow(title: "Start with timeboxes", detail: "A timebox kicks off a Pomodoro and its end stops it.", isOn: $settings.pomodoroFollowsTimebox)
-                }
-
-                section("Drop field")
-                Tile {
-                    HStack {
-                        label("Which key summons it?", "Hold it while you drag a file – the field opens under your cursor.")
-                        Spacer()
-                        Picker("", selection: $settings.fieldKey) {
-                            ForEach(FieldKey.allCases) { Text($0.symbol).tag($0) }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(width: 170)
-                    }
-                }
-
-                section("Advanced")
-                Text("Extra tools behind the › on the right of the drop field. Only the ones that fit what you drag show up: image tools for images, video tools for videos and so on.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.bottom, 6)
-                ForEach(ToolGroup.allCases) { group in
-                    AdvancedGroupTile(group: group, settings: settings)
-                }
-
-                section("Exceptions")
-                AppListTile(
-                    title: "The clipboard forgets everything here",
-                    detail: "Password managers are already in. Better safe than sorry.",
-                    bundleIDs: $settings.excludedClipboardApps
-                )
-                AppListTile(
-                    title: "No drop field in these apps",
-                    detail: "For apps where you drag with \(settings.fieldKey.symbol) all the time.",
-                    bundleIDs: $settings.excludedDragApps
-                )
-
-                section("Make it yours")
-                Tile(padding: 16) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Remix the app with AI").font(.system(size: 15, weight: .medium))
-                        Text("Copy the prompt, paste it into Claude Code (or any AI coding tool) and it sets everything up, then asks you what to change – as multiple choice. No Swift needed.")
-                            .font(.system(size: 13))
-                            .foregroundStyle(Theme.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        PromptBox(copied: $copied)
-                    }
-                }
-
-                section("About")
-                Tile(padding: 16) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("OpenSwissknife \(AppInfo.version)").font(.system(size: 15, weight: .medium))
-                        Text("Open source under GPL-3.0. Grab the code and build your own version – with AI it's quicker than you think.")
-                            .font(.system(size: 13))
-                            .foregroundStyle(Theme.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text("Still early days, so things can break now and then – keep backups of important files. Provided as is, without any warranty. Details in the README.")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        HStack(spacing: 8) {
-                            Button("Open GitHub") { NSWorkspace.shared.open(AppInfo.repoURL) }.buttonStyle(.pill)
-                            Button("Report a bug") { NSWorkspace.shared.open(AppInfo.repoURL.appendingPathComponent("issues")) }.buttonStyle(.pill)
-                        }
-                    }
-                }
+                tabBar
             }
             .padding(.horizontal, 24)
             .padding(.top, GlassWindow.chromeHeight)
-            .padding(.bottom, 24)
+            .padding(.bottom, 4)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: Theme.gap) {
+                    switch tab {
+                    case .general: general
+                    case .notch: notch
+                    case .clipboard: clipboard
+                    case .field: field
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.bottom, 24)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .id(tab) // every tab starts at the top
         }
         .onAppear { launchAtLogin = settings.launchAtLogin }
         .onChange(of: launchAtLogin) { _, on in settings.launchAtLogin = on }
     }
+
+    // MARK: Tab bar
+
+    /// Segments 4 pt inside the bar, so their corners are 4 pt tighter (like the clipboard's).
+    private var tabBar: some View {
+        HStack(spacing: 2) {
+            ForEach(SettingsTab.allCases) { item in
+                let selected = item == tab
+                HStack(spacing: 8) {
+                    if let tool = item.tool {
+                        ToolIcon(tool: tool, size: 20)
+                    } else {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 13, weight: .medium))
+                            .frame(width: 20, height: 20)
+                    }
+                    Text(item.rawValue).font(.system(size: 13, weight: .medium))
+                }
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity)
+                .frame(height: 36)
+                .foregroundStyle(selected ? Theme.onSelection : Theme.text)
+                .background {
+                    if selected {
+                        RoundedRectangle(cornerRadius: Theme.radiusSegment, style: .continuous)
+                            .fill(Theme.selection)
+                            .matchedGeometryEffect(id: "tab", in: tabs)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture { withAnimation(.snappy(duration: 0.25)) { tab = item } }
+            }
+        }
+        .padding(4)
+        .background(Theme.tile, in: RoundedRectangle(cornerRadius: Theme.radiusTile, style: .continuous))
+    }
+
+    // MARK: General
+
+    @ViewBuilder private var general: some View {
+        section("App")
+        Tile {
+            SwitchRow(title: "Launch at login", detail: "So everything's there when you need it.", isOn: $launchAtLogin)
+        }
+        Tile {
+            HStack {
+                label("Tour & intro", "Wanna see it all again? Or just the intro, for the vibes.")
+                Spacer(minLength: 12)
+                Button("Intro", action: replayIntro).buttonStyle(.pill)
+                Button("Tour", action: replayTour).buttonStyle(.pill)
+            }
+        }
+
+        section("Look")
+        AccentTile()
+
+        section("Make it yours")
+        Tile(padding: 16) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Remix the app with AI").font(.system(size: 15, weight: .medium))
+                Text("Copy the prompt, paste it into Claude Code (or any AI coding tool) and it sets everything up, then asks you what to change – as multiple choice. No Swift needed.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                PromptBox(copied: $copied)
+            }
+        }
+
+        section("About")
+        Tile(padding: 16) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("OpenSwissknife \(AppInfo.version)").font(.system(size: 15, weight: .medium))
+                Text("Open source under GPL-3.0. Grab the code and build your own version – with AI it's quicker than you think.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Still early days, so things can break now and then – keep backups of important files. Provided as is, without any warranty. Details in the README.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button("Open GitHub") { NSWorkspace.shared.open(AppInfo.repoURL) }.buttonStyle(.pill)
+                    Button("Report a bug") { NSWorkspace.shared.open(AppInfo.repoURL.appendingPathComponent("issues")) }.buttonStyle(.pill)
+                }
+            }
+        }
+    }
+
+    // MARK: Notch
+
+    @ViewBuilder private var notch: some View {
+        section("Notch")
+        Tile {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    label("Shortcut", "Opens and closes the notch from anywhere.")
+                    Spacer(minLength: 12)
+                    ShortcutRecorder(shortcut: $settings.notchShortcut, fallback: nil, settings: settings)
+                }
+                HStack {
+                    label("Close after", "How long the open notch waits once your pointer has left.")
+                    Spacer(minLength: 12)
+                    PillPicker(selection: $settings.notchCloseDelay, options: Settings.closeDelays, label: Self.seconds)
+                }
+            }
+        }
+
+        section("Calendar, Reminders & Timeboxes")
+        PermissionRow(
+            symbol: "calendar", title: "Calendar", detail: "Your events, in your calendar colors",
+            status: calendar.eventStatus, settingsAnchor: "Privacy_Calendars"
+        ) { Task { await calendar.requestEventAccess() } }
+        PermissionRow(
+            symbol: "checklist", title: "Reminders", detail: "Due to-dos to tick off",
+            status: calendar.reminderStatus, settingsAnchor: "Privacy_Reminders"
+        ) { Task { await calendar.requestReminderAccess() } }
+        Tile {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("How timeboxes work").font(.system(size: 14, weight: .medium))
+                Text("A timebox is a date with yourself: an event in your “Timebox” calendar. Start one right in the notch – hover a reminder under Today and hit the timer – or plan blocks in Calendar, also on your iPhone. While one runs, the notch opens on a focus view with the time left, ✓ and +15. Swipe sideways with two fingers for everything else.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        Tile {
+            HStack {
+                label("Timebox calendar", timeboxFailed
+                      ? "Didn't work – create it in Calendar and name it “Timebox”."
+                      : "Its color is the color of your timeboxes.")
+                Spacer(minLength: 12)
+                if calendar.hasTimeboxCalendar {
+                    DonePill(text: "All set")
+                } else {
+                    Button("Create") { timeboxFailed = !calendar.createTimeboxCalendar() }
+                        .buttonStyle(.pill)
+                        .disabled(!calendar.hasEventAccess)
+                }
+            }
+        }
+
+        section("Pomodoro")
+        PomodoroSettingsView(pomodoro: pomodoro)
+        Tile {
+            SwitchRow(title: "Start with timeboxes", detail: "A timebox kicks off a Pomodoro and its end stops it.", isOn: $settings.pomodoroFollowsTimebox)
+        }
+    }
+
+    // MARK: Clipboard
+
+    @ViewBuilder private var clipboard: some View {
+        section("Shortcuts")
+        Tile {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    label("Clipboard", "Opens your clipboard history from anywhere.")
+                    Spacer(minLength: 12)
+                    ShortcutRecorder(shortcut: $settings.clipboardShortcut, fallback: .clipboardDefault, settings: settings)
+                }
+                HStack {
+                    label("Shelf", "Jumps straight to the files on your shelf.")
+                    Spacer(minLength: 12)
+                    ShortcutRecorder(shortcut: $settings.shelfShortcut, fallback: nil, settings: settings)
+                }
+            }
+        }
+
+        section("Exceptions")
+        AppListTile(
+            title: "The clipboard forgets everything here",
+            detail: "Password managers are already in. Better safe than sorry.",
+            bundleIDs: $settings.excludedClipboardApps
+        )
+    }
+
+    // MARK: Drop field
+
+    @ViewBuilder private var field: some View {
+        section("Drop field")
+        Tile {
+            HStack {
+                label("Which key summons it?", "Hold it while you drag a file – the field opens under your cursor.")
+                Spacer(minLength: 12)
+                PillPicker(selection: $settings.fieldKey, options: FieldKey.allCases, label: \.symbol)
+            }
+        }
+
+        section("Layout")
+        FieldLayoutEditor(settings: settings)
+
+        section("Advanced")
+        Text("Extra tools behind the › on the right of the drop field. Only the ones that fit what you drag show up: image tools for images, video tools for videos and so on.")
+            .font(.system(size: 12))
+            .foregroundStyle(Theme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.bottom, 6)
+        ForEach(ToolGroup.allCases) { group in
+            AdvancedGroupTile(group: group, settings: settings)
+        }
+
+        section("Exceptions")
+        AppListTile(
+            title: "No drop field in these apps",
+            detail: "For apps where you drag with \(settings.fieldKey.symbol) all the time.",
+            bundleIDs: $settings.excludedDragApps
+        )
+    }
+
+    // MARK: Parts
 
     static func seconds(_ value: Double) -> String {
         value < 1 ? "\(value.formatted(.number.precision(.fractionLength(1)))) s" : "\(Int(value)) s"
@@ -256,6 +362,150 @@ struct SettingsView: View {
             Text(detail).font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+}
+
+/// The drop field's four big tiles, as a small copy of the real thing: drag a function from
+/// the list onto a tile, or one tile onto another to swap them.
+private struct FieldLayoutEditor: View {
+    @Bindable var settings: Settings
+    @State private var targeted: Int?
+
+    private static let tile = FieldLayout.tile
+    private static let gap = Theme.gap
+    private static var center: CGPoint { CGPoint(x: tile.width + gap / 2, y: tile.height + gap / 2) }
+
+    var body: some View {
+        Tile(padding: 16) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("What sits where").font(.system(size: 14, weight: .medium))
+                        Text("Drag a function onto a tile. Drag one tile onto another to swap them.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 12)
+                    if settings.fieldSlots != FieldSlot.defaults {
+                        Button("Reset") { withAnimation(.snappy(duration: 0.25)) { settings.fieldSlots = FieldSlot.defaults } }
+                            .buttonStyle(.pill)
+                            .transition(.opacity)
+                    }
+                }
+                HStack(alignment: .center, spacing: 16) {
+                    preview
+                    palette
+                }
+            }
+        }
+    }
+
+    /// The 2×2 grid around the centre circle, on a darker plate like the field's glass.
+    private var preview: some View {
+        VStack(spacing: Self.gap) {
+            HStack(spacing: Self.gap) { slot(0); slot(1) }
+            HStack(spacing: Self.gap) { slot(2); slot(3) }
+        }
+        .overlay {
+            ZStack {
+                Circle().strokeBorder(Theme.textSecondary.opacity(0.3), lineWidth: 1.5)
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+            .frame(width: FieldLayout.hole * 2, height: FieldLayout.hole * 2)
+            .allowsHitTesting(false)
+        }
+        .padding(Theme.inset)
+        .background(Theme.tile, in: RoundedRectangle(cornerRadius: Theme.radiusOuter, style: .continuous))
+    }
+
+    private func slot(_ index: Int) -> some View {
+        let slot = settings.fieldSlots[index]
+        let size = Self.tile
+        let rect = CGRect(
+            x: index % 2 == 0 ? 0 : size.width + Self.gap, y: index < 2 ? 0 : size.height + Self.gap,
+            width: size.width, height: size.height
+        )
+        let highlighted = targeted == index
+        let accent = Theme.accent
+        return VStack(spacing: 7) {
+            Image(systemName: slot.symbol)
+                .font(.system(size: 21, weight: .medium))
+                .frame(height: 24)
+            Text(slot.title.uppercased())
+                .font(.system(size: 10, weight: .semibold))
+                .tracking(0.6)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .opacity(highlighted ? 1 : 0.7)
+        }
+        .padding(.horizontal, 4)
+        // Nudged away from the centre circle, like in the field.
+        .offset(x: index % 2 == 0 ? -4 : 4, y: index < 2 ? -3 : 3)
+        .foregroundStyle(highlighted ? Theme.onSolid(accent) : Theme.text)
+        .frame(width: size.width, height: size.height)
+        .background(
+            MainTileShape(rect: rect, center: Self.center, radius: Theme.radiusTile, knockout: FieldLayout.knockout)
+                .fill(highlighted ? Color(nsColor: accent) : Theme.tile)
+        )
+        .contentShape(Rectangle())
+        .scaleEffect(highlighted ? 1.04 : 1)
+        .animation(.spring(response: 0.2, dampingFraction: 0.7), value: highlighted)
+        .draggable(slot.rawValue) { chip(slot) }
+        .dropDestination(for: String.self) { items, _ in
+            guard let raw = items.first, let dropped = FieldSlot(rawValue: raw) else { return false }
+            withAnimation(.snappy(duration: 0.25)) { settings.place(dropped, at: index) }
+            Haptics.tap()
+            return true
+        } isTargeted: { inside in
+            if inside { targeted = index } else if targeted == index { targeted = nil }
+        }
+    }
+
+    /// Everything that can go on a tile; the ones already placed are marked.
+    private var palette: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(FieldSlot.allCases) { slot in
+                let placed = settings.fieldSlots.contains(slot)
+                HStack(spacing: 8) {
+                    Image(systemName: slot.symbol)
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 18)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(slot.title).font(.system(size: 12, weight: .medium))
+                        Text(slot.detail)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if placed {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(Theme.accentColor)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(Theme.tile, in: RoundedRectangle(cornerRadius: Theme.radiusBlock - 2, style: .continuous))
+                .opacity(placed ? 0.6 : 1)
+                .contentShape(Rectangle())
+                .draggable(slot.rawValue) { chip(slot) }
+                .help(placed ? "Already on a tile – drag it onto another to swap" : "Drag it onto a tile")
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func chip(_ slot: FieldSlot) -> some View {
+        Label(slot.title, systemImage: slot.symbol)
+            .font(.system(size: 12, weight: .medium))
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .foregroundStyle(Theme.onSolid(Theme.accent))
+            .background(Theme.accentColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }
 

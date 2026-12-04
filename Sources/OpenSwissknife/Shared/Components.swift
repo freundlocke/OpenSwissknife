@@ -100,6 +100,42 @@ struct Tile<Content: View>: View {
     }
 }
 
+/// Segmented choice in the app's own style. The system segmented picker sized itself wrong
+/// under Liquid Glass and stuck out of its tile; this one is exactly as wide as its options.
+struct PillPicker<Value: Hashable>: View {
+    @Binding var selection: Value
+    let options: [Value]
+    let label: (Value) -> String
+    @Namespace private var namespace
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.self) { option in
+                let selected = option == selection
+                Text(label(option))
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .lineLimit(1)
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
+                    .foregroundStyle(selected ? Theme.onSelection : Theme.text)
+                    .background {
+                        if selected {
+                            RoundedRectangle(cornerRadius: Theme.radiusBlock - 3, style: .continuous)
+                                .fill(Theme.selection)
+                                .matchedGeometryEffect(id: "selection", in: namespace)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { withAnimation(.snappy(duration: 0.22)) { selection = option } }
+            }
+        }
+        // 3 pt inside the control, so the corners stay concentric.
+        .padding(3)
+        .background(Theme.tile, in: RoundedRectangle(cornerRadius: Theme.radiusBlock, style: .continuous))
+        .fixedSize()
+    }
+}
+
 struct PillButtonStyle: ButtonStyle {
     var prominent = false
 
