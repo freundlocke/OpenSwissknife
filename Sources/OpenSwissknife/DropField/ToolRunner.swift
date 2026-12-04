@@ -21,8 +21,7 @@ enum ToolRunner {
             shelf.add(urls)
             Toast.shared.done(Outcome(title: "Parked on the shelf", detail: "It waits in the clipboard's Shelf tab for 24 hours"))
         case .airDrop:
-            NSApp.activate()
-            NSSharingService(named: .sendViaAirDrop)?.perform(withItems: urls)
+            AirDropPresenter.send(urls)
         case .copyPath:
             let paths = urls.map(\.path).joined(separator: "\n")
             NSPasteboard.general.clearContents()
@@ -293,5 +292,61 @@ enum DocumentPrinter {
         operation.showsProgressPanel = false
         guard operation.run() else { throw ToolError("Couldn't turn \(url.lastPathComponent) into a PDF.") }
         return output
+    }
+}
+
+/// Shows the AirDrop panel as a sheet on an invisible anchor window. Without a source
+/// window macOS presents it in a full-screen overlay and lets it glide across the screen.
+@MainActor
+final class AirDropPresenter: NSObject, NSSharingServiceDelegate {
+    private static var current: AirDropPresenter?
+    private let anchor: NSWindow
+
+    /// About the panel's width; the anchor sits mid-screen on the screen under the cursor.
+    private static let panelWidth: CGFloat = 420
+
+    static func send(_ urls: [URL]) {
+        guard let service = NSSharingService(named: .sendViaAirDrop) else { return }
+        current?.finish()
+        let presenter = AirDropPresenter()
+        current = presenter
+        service.delegate = presenter
+        NSApp.activate()
+        presenter.anchor.orderFrontRegardless()
+        service.perform(withItems: urls)
+    }
+
+    override init() {
+        let mouse = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? .zero
+        // The panel centres itself on this 1 pt line, so it opens mid-screen and stays put.
+        let frame = NSRect(x: visible.midX - Self.panelWidth / 2, y: visible.midY, width: Self.panelWidth, height: 1)
+        anchor = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        anchor.isOpaque = false
+        anchor.backgroundColor = .clear
+        anchor.hasShadow = false
+        anchor.ignoresMouseEvents = true
+        anchor.isReleasedWhenClosed = false
+        anchor.level = .floating
+        anchor.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        super.init()
+    }
+
+    private func finish() {
+        anchor.orderOut(nil)
+        if Self.current === self { Self.current = nil }
+    }
+
+    nonisolated func sharingService(_ sharingService: NSSharingService, sourceWindowForShareItems items: [Any], sharingContentScope: UnsafeMutablePointer<NSSharingService.SharingContentScope>) -> NSWindow? {
+        MainActor.assumeIsolated { anchor }
+    }
+
+    nonisolated func sharingService(_ sharingService: NSSharingService, didShareItems items: [Any]) {
+        MainActor.assumeIsolated { finish() }
+    }
+
+    nonisolated func sharingService(_ sharingService: NSSharingService, didFailToShareItems items: [Any], error: any Error) {
+        MainActor.assumeIsolated { finish() }
     }
 }
