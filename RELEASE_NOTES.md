@@ -2,6 +2,11 @@
 
 What changed in each version of OpenSwissknife. The newest is on top.
 
+## Unreleased
+
+### Settings
+- **Switch tools off:** Notch, Clipboard and Drop field each have an on/off switch at the top of their tab. Off means really off: no clipboard polling, no drag watching, no notch window, no shortcuts. The Shelf tile leaves the drop field while the clipboard is off.
+
 ## 1.1.1 – 4 Dec 2026
 
 ### Drop field

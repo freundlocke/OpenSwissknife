@@ -532,7 +532,9 @@ struct FieldContent: Equatable {
     @MainActor
     static func make(for files: DraggedFiles, settings: Settings) -> FieldContent {
         let arrangement = settings.fieldArrangement
-        let rows = arrangement.rows.map { $0.map { $0.item(for: files) } }
+        // The shelf lives in the clipboard popup, so it's gone while that is off.
+        let shelfOff = !settings.clipboardEnabled
+        let rows = arrangement.rows.map { $0.filter { !(shelfOff && $0 == .shelf) }.map { $0.item(for: files) } }
         // A Files tool on a big tile isn't offered again behind the ›.
         let onTiles = Set(arrangement.all.compactMap(\.tool))
 

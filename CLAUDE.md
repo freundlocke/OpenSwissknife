@@ -55,6 +55,10 @@ scripts/               build-app.sh, create-signing-cert.sh, install.sh, ci-impo
 
 ## Hard rules
 
+### Tools on/off
+
+`Settings.notchEnabled` / `clipboardEnabled` / `fieldEnabled` (default on), switched at the top of each tool's tab. `AppDelegate.applyTools()` starts or stops each one (`ClipboardStore.stop()`, `DropFieldController.stop()`, `NotchController.setEnabled`) and re-registers the hotkeys. A tool that is off must keep nothing alive: no timer, monitor, window or hotkey. The Shelf tile leaves the drop field while the clipboard is off, since the shelf lives in its popup.
+
 ### Energy
 
 Energy use is a core goal. Don't add timers that tick.

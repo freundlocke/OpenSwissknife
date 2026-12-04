@@ -76,12 +76,21 @@ final class ClipboardStore {
     }
 
     func start() {
+        guard timer == nil else { return }
+        // Whatever was copied while it was off isn't recorded.
+        lastChangeCount = pasteboard.changeCount
         let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
         t.tolerance = 0.25
         RunLoop.main.add(t, forMode: .common)
         timer = t
+    }
+
+    /// Off means off: no polling at all.
+    func stop() {
+        timer?.invalidate()
+        timer = nil
     }
 
     /// Puts an item back on the pasteboard and moves it to the top ("set as first").

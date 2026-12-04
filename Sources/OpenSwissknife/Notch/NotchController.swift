@@ -122,11 +122,13 @@ final class NotchController {
     private var outsideClick: Any?
     /// Fires when the user opens the notch (used by the onboarding).
     var onOpen: (() -> Void)?
+    private(set) var isEnabled: Bool
 
     init(calendar: CalendarService, pomodoro: PomodoroTimer, settings: Settings) {
         self.calendar = calendar
         self.pomodoro = pomodoro
         self.settings = settings
+        isEnabled = settings.notchEnabled
         let host = NotchHostingView(rootView: NotchView(model: model, calendar: calendar, pomodoro: pomodoro) { [weak self] in self?.close() })
         self.host = host
         host.sizingOptions = []
@@ -145,7 +147,7 @@ final class NotchController {
         container.addSubview(host)
         panel.contentView = container
         layout()
-        panel.orderFrontRegardless()
+        if isEnabled { panel.orderFrontRegardless() }
         observeActivity()
 
         NotificationCenter.default.addObserver(
@@ -157,7 +159,29 @@ final class NotchController {
 
     // MARK: - Public
 
+    /// Off: the panel is gone and no monitor, task or animation is left running.
+    func setEnabled(_ on: Bool) {
+        guard on != isEnabled else { return }
+        isEnabled = on
+        if on {
+            layout()
+            panel.orderFrontRegardless()
+            return
+        }
+        collapseTask?.cancel()
+        exitTask?.cancel()
+        resizeTask?.cancel()
+        stopLeaveWatch()
+        if let outsideClick { NSEvent.removeMonitor(outsideClick) }
+        outsideClick = nil
+        model.state = .closed // straight away, nobody is looking
+        host.hoverRect = hoverRect(for: .closed, page: model.page)
+        updateScrollMonitor()
+        panel.orderOut(nil)
+    }
+
     func open(byUser: Bool = false) {
+        guard isEnabled else { return }
         collapseTask?.cancel()
         // A running (or just finished) timebox gets the focus page first.
         let page: NotchPage = model.state == .open ? model.page : (calendar.timebox == nil ? .overview : .focus)
@@ -175,6 +199,7 @@ final class NotchController {
 
     /// The notch shortcut: opens it, or closes it when it's open.
     func toggle() {
+        guard isEnabled else { return }
         if model.state == .open { return close() }
         open(byUser: true)
         guard outsideClick == nil else { return }
@@ -187,6 +212,7 @@ final class NotchController {
     /// Opens briefly (Pomodoro phase change, a timebox starting or ending), then closes
     /// unless the pointer is on it.
     func peek() {
+        guard isEnabled else { return }
         open()
         scheduleCollapse(after: 4)
     }

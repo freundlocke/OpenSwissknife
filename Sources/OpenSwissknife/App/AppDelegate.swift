@@ -24,13 +24,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         setUpStatusItem()
 
-        clipboard.start()
         notch = NotchController(calendar: calendar, pomodoro: pomodoro, settings: settings)
         clipboardPanel = ClipboardPanelController(store: clipboard, shelf: shelf)
         dropField = DropFieldController(shelf: shelf, settings: settings)
-        dropField?.start()
 
-        registerHotKeys()
+        applyTools()
+        settings.onToolsChange = { [weak self] in self?.applyTools() }
         settings.onShortcutsChange = { [weak self] in self?.registerHotKeys() }
         // The physical key behind "Y" depends on the layout, so follow layout switches.
         DistributedNotificationCenter.default().addObserver(
@@ -68,6 +67,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Starts or stops each tool as the settings say. A tool that is off keeps nothing alive:
+    /// no poll, no monitor, no hotkey, no window.
+    private func applyTools() {
+        if settings.clipboardEnabled {
+            clipboard.start()
+        } else {
+            clipboard.stop()
+            clipboardPanel?.hide()
+        }
+        if settings.fieldEnabled { dropField?.start() } else { dropField?.stop() }
+        notch?.setEnabled(settings.notchEnabled)
+        registerHotKeys()
+    }
+
     /// Clipboard (default ⌘⇧Y, Y looked up in the current layout) and, if recorded, the
     /// shelf and notch shortcuts. Off while a new shortcut is being recorded in the settings.
     private func registerHotKeys() {
@@ -79,15 +92,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         notchHotKey = nil
         guard !settings.recordingShortcut else { return }
         let clipboardKey = settings.clipboardShortcut ?? .clipboardDefault
-        hotKey = HotKey(keyCode: clipboardKey.keyCode, modifiers: clipboardKey.modifiers) { [weak self] in
-            self?.clipboardPanel?.toggle()
-        }
-        if let shelfKey = settings.shelfShortcut, shelfKey != clipboardKey {
-            shelfHotKey = HotKey(keyCode: shelfKey.keyCode, modifiers: shelfKey.modifiers) { [weak self] in
-                self?.clipboardPanel?.toggleShelf()
+        if settings.clipboardEnabled {
+            hotKey = HotKey(keyCode: clipboardKey.keyCode, modifiers: clipboardKey.modifiers) { [weak self] in
+                self?.clipboardPanel?.toggle()
+            }
+            if let shelfKey = settings.shelfShortcut, shelfKey != clipboardKey {
+                shelfHotKey = HotKey(keyCode: shelfKey.keyCode, modifiers: shelfKey.modifiers) { [weak self] in
+                    self?.clipboardPanel?.toggleShelf()
+                }
             }
         }
-        if let notchKey = settings.notchShortcut, notchKey != clipboardKey, notchKey != settings.shelfShortcut {
+        if settings.notchEnabled, let notchKey = settings.notchShortcut, notchKey != clipboardKey, notchKey != settings.shelfShortcut {
             notchHotKey = HotKey(keyCode: notchKey.keyCode, modifiers: notchKey.modifiers) { [weak self] in
                 self?.notch?.toggle()
             }
@@ -213,9 +228,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Just the essentials; everything else lives in the notch and the settings.
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        add(menu, "Open clipboard", #selector(openClipboard), shortcut: settings.clipboardShortcut ?? .clipboardDefault)
-        add(menu, "Open shelf", #selector(openShelf), shortcut: settings.shelfShortcut)
-        menu.addItem(.separator())
+        if settings.clipboardEnabled {
+            add(menu, "Open clipboard", #selector(openClipboard), shortcut: settings.clipboardShortcut ?? .clipboardDefault)
+            add(menu, "Open shelf", #selector(openShelf), shortcut: settings.shelfShortcut)
+            menu.addItem(.separator())
+        }
         add(menu, "Settings …", #selector(openSettings), key: ",")
         add(menu, "Bye! (Quit)", #selector(NSApplication.terminate(_:)), key: "q", target: NSApp)
     }

@@ -107,9 +107,19 @@ final class DropFieldController {
     }
 
     func start() {
+        guard monitor == nil else { return }
         monitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDragged) { [weak self] _ in
             MainActor.assumeIsolated { self?.mouseDragged() }
         }
+    }
+
+    /// Off means off: no monitor, no watch, no panel.
+    func stop() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        dragWatch?.invalidate()
+        dragWatch = nil
+        hide()
     }
 
     // MARK: - Drag detection

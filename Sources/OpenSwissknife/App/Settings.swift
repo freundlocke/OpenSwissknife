@@ -85,6 +85,19 @@ final class Settings {
         didSet { defaults.set(fieldArrangement.raw, forKey: "fieldRows") }
     }
 
+    /// The three tools can be switched off one by one (Settings, at the top of each tab).
+    var notchEnabled: Bool {
+        didSet { defaults.set(notchEnabled, forKey: "notchEnabled"); onToolsChange?() }
+    }
+
+    var clipboardEnabled: Bool {
+        didSet { defaults.set(clipboardEnabled, forKey: "clipboardEnabled"); onToolsChange?() }
+    }
+
+    var fieldEnabled: Bool {
+        didSet { defaults.set(fieldEnabled, forKey: "fieldEnabled"); onToolsChange?() }
+    }
+
     /// Seconds the open notch waits after the pointer left before it closes.
     var notchCloseDelay: Double {
         didSet { defaults.set(notchCloseDelay, forKey: "notchCloseDelay") }
@@ -128,6 +141,7 @@ final class Settings {
     }
 
     @ObservationIgnored var onShortcutsChange: (() -> Void)?
+    @ObservationIgnored var onToolsChange: (() -> Void)?
 
     init() {
         excludedClipboardApps = defaults.stringArray(forKey: "excludedClipboardApps") ?? Self.defaultExcludedClipboardApps
@@ -137,6 +151,10 @@ final class Settings {
         disabledTools = Set(defaults.stringArray(forKey: "disabledTools") ?? [])
         onboardingDone = defaults.bool(forKey: "onboardingDone")
         notchCloseDelay = defaults.object(forKey: "notchCloseDelay") as? Double ?? 0.5
+        // New keys: everything stays on for people who update.
+        notchEnabled = defaults.object(forKey: "notchEnabled") as? Bool ?? true
+        clipboardEnabled = defaults.object(forKey: "clipboardEnabled") as? Bool ?? true
+        fieldEnabled = defaults.object(forKey: "fieldEnabled") as? Bool ?? true
         pomodoroFollowsTimebox = defaults.object(forKey: "pomodoroFollowsTimebox") as? Bool ?? true
         clipboardShortcut = Shortcut(dictionary: defaults.dictionary(forKey: "clipboardShortcut"))
         shelfShortcut = Shortcut(dictionary: defaults.dictionary(forKey: "shelfShortcut"))

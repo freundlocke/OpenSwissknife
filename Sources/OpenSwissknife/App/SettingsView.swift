@@ -119,9 +119,12 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: Theme.gap) {
                     switch tab {
                     case .general: general
-                    case .notch: notch
-                    case .clipboard: clipboard
-                    case .field: field
+                    case .notch:
+                        toolTab($settings.notchEnabled, title: "Notch", detail: "Today's agenda, reminders, timeboxes and the Pomodoro, up in the notch.") { notch }
+                    case .clipboard:
+                        toolTab($settings.clipboardEnabled, title: "Clipboard", detail: "History and shelf in a popup. Off, it stops recording and the shelf goes with it.") { clipboard }
+                    case .field:
+                        toolTab($settings.fieldEnabled, title: "Drop field", detail: "Drag a file with ⌃ or ⇧ held and it shows up under your cursor.") { field }
                     }
                 }
                 .padding(.horizontal, 24)
@@ -151,6 +154,7 @@ struct SettingsView: View {
                     }
                     Text(item.rawValue).font(.system(size: 13, weight: .medium))
                 }
+                .opacity(isOn(item) ? 1 : 0.45) // a tool that's off looks it
                 .padding(.horizontal, 12)
                 .frame(maxWidth: .infinity)
                 .frame(height: 36)
@@ -168,6 +172,25 @@ struct SettingsView: View {
         }
         .padding(4)
         .background(Theme.tile, in: RoundedRectangle(cornerRadius: Theme.radiusTile, style: .continuous))
+    }
+
+    private func isOn(_ tab: SettingsTab) -> Bool {
+        switch tab {
+        case .general: true
+        case .notch: settings.notchEnabled
+        case .clipboard: settings.clipboardEnabled
+        case .field: settings.fieldEnabled
+        }
+    }
+
+    /// The on/off switch on top of a tool's tab; everything below greys out while it's off.
+    @ViewBuilder private func toolTab<Content: View>(
+        _ isOn: Binding<Bool>, title: String, detail: String, @ViewBuilder content: () -> Content
+    ) -> some View {
+        Tile { SwitchRow(title: title, detail: detail, isOn: isOn) }
+        VStack(alignment: .leading, spacing: Theme.gap) { content() }
+            .opacity(isOn.wrappedValue ? 1 : 0.4)
+            .disabled(!isOn.wrappedValue)
     }
 
     // MARK: General
