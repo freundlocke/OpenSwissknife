@@ -2,6 +2,11 @@
 
 What changed in each version of OpenSwissknife. The newest is on top.
 
+## 1.1.1 – 4 Dec 2026
+
+### Drop field
+- **Fewer, bigger tiles:** drag functions onto the field and back off in Settings → Drop field. A function alone in its row gets the whole row – say, AirDrop big on top with Path and ZIP below. Click a function in the list to add or remove it, or use the × on a tile.
+
 ## 1.1.0 – 4 Dec 2026
 
 ### Drop field
