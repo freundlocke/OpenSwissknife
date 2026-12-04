@@ -49,6 +49,10 @@ make run       # debug build with output in the terminal
 
 The app idles without timers that tick. Calendar and reminders reload only when EventKit reports a change (or you open the notch); a timebox wakes the app once at its start and once at its end. The Pomodoro timer wakes only at the end of a phase. The clipboard is checked every 0.5 s with a tolerance, so macOS can bundle these wakeups. That check is a single integer comparison. The drop field checks modifier keys only while a file is being dragged.
 
+## What's new
+
+Every version's changes are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
+
 ## Bugs and ideas
 
 Found a bug or have an idea? [Open an issue](https://github.com/freundlocke/OpenSwissknife/issues). Built something cool? Pull requests are welcome.
