@@ -63,6 +63,9 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate {
     private var keyMonitor: Any?
     /// Bumped on every show/hide so a finishing hide animation can't order out a fresh show.
     private var generation = 0
+    /// The cards as they were when one was picked. Copying moves the pick to the front of
+    /// the history, and without this the row reshuffled while the panel slid away.
+    private var frozenCards: [PopupCard]?
     var onShow: (() -> Void)?
 
     init(store: ClipboardStore, shelf: ShelfStore) {
@@ -106,6 +109,7 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate {
 
         isShown = true
         generation += 1
+        frozenCards = nil
         model.query = ""
         model.selection = 0
         model.focusToken += 1
@@ -135,11 +139,12 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate {
         keyMonitor = nil
         model.commandHeld = false
 
+        // Back the way it came: down towards where the show started, fading on the way.
         var end = panel.frame
-        end.origin.y -= 28
+        end.origin.y -= 12 + Self.height * 0.35
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.16
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            context.duration = 0.2
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0, 0.8, 0.4)
             panel.animator().setFrame(end, display: true)
             panel.animator().alphaValue = 0
         } completionHandler: {
@@ -172,6 +177,7 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate {
     // MARK: - Cards
 
     private var cards: [PopupCard] {
+        if let frozenCards { return frozenCards }
         let q = model.query.trimmingCharacters(in: .whitespaces).lowercased()
         switch model.board {
         case .history:
@@ -192,10 +198,13 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    /// Click, Enter or ⌘1–9: copy and close.
+    /// Click, Enter or ⌘1–9: copy and close. The picked card stays lit and in place while
+    /// the panel slides away.
     private func activate(_ index: Int) {
         let cards = cards
-        guard cards.indices.contains(index) else { return }
+        guard isShown, cards.indices.contains(index) else { return }
+        frozenCards = cards
+        model.selection = index
         put(cards[index])
         hide()
     }

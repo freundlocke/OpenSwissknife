@@ -83,6 +83,8 @@ struct ClipboardView: View {
                                 )
                                 // A click picks the card: copied, panel closes.
                                 .onTapGesture { activate(index) }
+                                // Files, text and links can be dragged out, e.g. into Finder or Mail.
+                                .draggableCard(card)
                             }
                         }
                     }
@@ -123,6 +125,39 @@ extension ClipboardView {
             }
         }
         .padding(Theme.inset)
+    }
+}
+
+extension PopupCard {
+    /// What a card hands over when it's dragged out of the popup: its file, text or link.
+    var dragProvider: NSItemProvider? {
+        switch self {
+        case .shelf(let item):
+            return Self.provider(for: item.url)
+        case .clip(let item):
+            switch item.content {
+            case .files(let urls): return urls.first.map(Self.provider)
+            case .text(let text): return NSItemProvider(object: text as NSString)
+            case .link(let url): return NSItemProvider(object: url as NSURL)
+            case .image, .color: return nil
+            }
+        }
+    }
+
+    private static func provider(for url: URL) -> NSItemProvider {
+        let provider = NSItemProvider(object: url as NSURL)
+        provider.suggestedName = url.lastPathComponent
+        return provider
+    }
+}
+
+private extension View {
+    @ViewBuilder func draggableCard(_ card: PopupCard) -> some View {
+        if card.dragProvider != nil {
+            onDrag { card.dragProvider ?? NSItemProvider() }
+        } else {
+            self
+        }
     }
 }
 
