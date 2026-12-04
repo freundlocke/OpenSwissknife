@@ -164,6 +164,9 @@ struct NotchView: View {
             if open {
                 ExpandedNotch(page: model.page, notch: notch, calendar: calendar, pomodoro: pomodoro, dismiss: dismiss)
                     .frame(width: NotchMetrics.bodySize(model.page).width, height: shape.height)
+                    // While a page switch resizes the shape, nothing sticks out of it.
+                    .frame(width: shape.width, height: shape.height)
+                    .clipShape(outline)
                     .transition(.asymmetric(
                         insertion: .opacity.combined(with: .scale(scale: 0.94, anchor: .top))
                             .animation(.spring(response: 0.38, dampingFraction: 0.86).delay(0.06)),
@@ -216,16 +219,26 @@ private struct ExpandedNotch: View {
     var body: some View {
         VStack(spacing: 0) {
             strip
-            Group {
-                switch page {
-                case .focus: focusPage
-                case .overview: overviewPage
+            // Pages cross-fade on top of each other, each at its own fixed size. In the plain
+            // VStack the outgoing page sat above the incoming one for a moment and both
+            // reflowed to the new size, which made the switch jump.
+            ZStack(alignment: .top) {
+                Group {
+                    switch page {
+                    case .focus: focusPage
+                    case .overview: overviewPage
+                    }
                 }
+                .padding(NotchMetrics.inset)
+                .frame(width: NotchMetrics.bodySize(page).width, height: NotchMetrics.bodySize(page).height)
+                .id(page)
+                .transition(.asymmetric(
+                    insertion: .opacity.combined(with: .scale(scale: 0.98, anchor: .top))
+                        .animation(.spring(response: 0.34, dampingFraction: 0.9).delay(0.08)),
+                    removal: .opacity.animation(.easeOut(duration: 0.1))
+                ))
             }
-            .padding(NotchMetrics.inset)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .id(page)
-            .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
     }
 
@@ -351,6 +364,15 @@ private struct ClosedActivity: View {
 
 // MARK: - Tiles
 
+/// One type scale for all tiles, so labels sit in the same spot and size everywhere.
+private enum NotchType {
+    static let label = Font.system(size: 13, weight: .medium)
+    static let big = Font.system(size: 34, weight: .medium)
+    /// Lifts a big number so its digits start level with a label's capitals next to it,
+    /// not with its taller line box.
+    static let bigCapOffset: CGFloat = 5
+}
+
 private struct NotchTile<Content: View>: View {
     var fill: Color = Theme.tile
     var padding = EdgeInsets(top: Theme.tilePadding, leading: Theme.tilePadding, bottom: Theme.tilePadding, trailing: Theme.tilePadding)
@@ -382,14 +404,16 @@ private struct TodayTile: View {
             CalendarService.openApp("com.apple.reminders")
             dismiss()
         }) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .lastTextBaseline) {
-                    Text("Today").font(.system(size: 13))
+            VStack(alignment: .leading, spacing: 8) {
+                // Label top left like on every tile, the count up in the top right corner.
+                HStack(alignment: .top) {
+                    Text("Today").font(NotchType.label)
                     Spacer()
                     Text("\(calendar.todos.count)")
-                        .font(.system(size: 34, weight: .medium))
+                        .font(NotchType.big)
                         .tracking(-1)
                         .contentTransition(.numericText())
+                        .alignmentGuide(.top) { $0[.top] + NotchType.bigCapOffset }
                 }
                 VStack(alignment: .leading, spacing: 7) {
                     ForEach(calendar.todos.prefix(5)) { todo in
@@ -669,12 +693,12 @@ private struct NowTile: View {
             }) {
                 VStack(alignment: .leading, spacing: 6) {
                     if let current {
-                        Text("until \(Format.time.string(from: current.end))").font(.system(size: 12))
+                        Text("until \(Format.time.string(from: current.end))").font(NotchType.label)
                         Text("\(Int(ceil(current.end.timeIntervalSince(context.date) / 60)))'")
-                            .font(.system(size: 34, weight: .medium))
+                            .font(NotchType.big)
                             .tracking(-1)
                     } else {
-                        Text("Free").font(.system(size: 12))
+                        Text("Free").font(NotchType.label)
                         Text(nextLabel(at: context.date)).font(.system(size: 13)).lineLimit(2)
                     }
                 }
@@ -804,24 +828,39 @@ private struct TimeboxTile: View {
 private struct PomodoroTile: View {
     let pomodoro: PomodoroTimer
     let color: NSColor
+    /// Bumped on every click, so the tile answers with a little squeeze.
+    @State private var presses = 0
 
     var body: some View {
+        let ink = Theme.calendarText(color)
         // The whole tile starts and pauses it.
-        NotchTile(fill: Theme.calendarFill(color), action: { pomodoro.toggle() }) {
+        NotchTile(fill: Theme.calendarFill(color), action: {
+            pomodoro.toggle()
+            presses += 1
+            Haptics.tap()
+        }) {
             VStack(alignment: .leading) {
-                HStack {
-                    Text(pomodoro.phase.rawValue).font(.system(size: 12))
+                HStack(alignment: .top) {
+                    Text(pomodoro.phase.rawValue).font(NotchType.label)
                     Spacer()
-                    Image(systemName: pomodoro.isRunning ? "pause" : "play")
-                        .font(.system(size: 12, weight: .medium))
+                    // A solid button, so it reads as one: the symbol in the tile's own colour.
+                    Image(systemName: pomodoro.isRunning ? "pause.fill" : "play.fill")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(Color(nsColor: color))
+                        .offset(x: pomodoro.isRunning ? 0 : 1) // the triangle looks off-centre otherwise
                         .contentTransition(.symbolEffect(.replace))
+                        .frame(width: 28, height: 28)
+                        .background(ink, in: Circle())
+                        .symbolEffect(.bounce, value: presses)
+                        .alignmentGuide(.top) { $0[.top] + 6 }
+                        .help(pomodoro.isRunning ? "Pause" : "Start")
                 }
                 Spacer(minLength: 0)
                 HStack(alignment: .lastTextBaseline) {
                     // Seconds only tick while the notch is open and the timer runs.
                     TimelineView(.animation(minimumInterval: 1, paused: !pomodoro.isRunning)) { context in
                         Text(clock(pomodoro.remaining(at: context.date)))
-                            .font(.system(size: 18).monospacedDigit())
+                            .font(.system(size: 22, weight: .medium).monospacedDigit())
                     }
                     Spacer()
                     HStack(spacing: 4) {
@@ -834,7 +873,13 @@ private struct PomodoroTile: View {
                     }
                 }
             }
-            .foregroundStyle(Theme.calendarText(color))
+            .foregroundStyle(ink)
+        }
+        .keyframeAnimator(initialValue: 1.0, trigger: presses) { tile, scale in
+            tile.scaleEffect(scale)
+        } keyframes: { _ in
+            CubicKeyframe(0.95, duration: 0.08)
+            SpringKeyframe(1.0, duration: 0.35, spring: .bouncy)
         }
     }
 

@@ -117,6 +117,9 @@ final class NotchController {
     /// Mouse monitors while a page swipe left the pointer beside the (smaller) notch.
     private var leaveWatch: [Any] = []
     private var closedAt = Date.distantPast
+    /// While the notch is open from the shortcut: a click anywhere else closes it again,
+    /// since the pointer may never have been on it (so no exit would close it).
+    private var outsideClick: Any?
     /// Fires when the user opens the notch (used by the onboarding).
     var onOpen: (() -> Void)?
 
@@ -168,6 +171,17 @@ final class NotchController {
     func close() {
         collapseTask?.cancel()
         transition(to: .closed)
+    }
+
+    /// The notch shortcut: opens it, or closes it when it's open.
+    func toggle() {
+        if model.state == .open { return close() }
+        open(byUser: true)
+        guard outsideClick == nil else { return }
+        // Global monitors only see clicks in other apps, so clicks on the notch don't count.
+        outsideClick = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            MainActor.assumeIsolated { self?.close() }
+        }
     }
 
     /// Opens briefly (Pomodoro phase change, a timebox starting or ending), then closes
@@ -389,7 +403,11 @@ final class NotchController {
         }
         host.hoverRect = hoverRect(for: state, page: newPage)
         updateScrollMonitor()
-        if state != .open { stopLeaveWatch() }
+        if state != .open {
+            stopLeaveWatch()
+            if let outsideClick { NSEvent.removeMonitor(outsideClick) }
+            outsideClick = nil
+        }
 
         // …and shrink it only once the shape has settled (the closing spring needs ~0.6 s).
         if union != new {
