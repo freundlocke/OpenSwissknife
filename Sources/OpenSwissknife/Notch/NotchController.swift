@@ -32,19 +32,33 @@ final class NotchPanel: NSPanel {
 
     override var canBecomeKey: Bool { true }
 
+    /// Finger movement in points (right / down positive), plus whether it's momentum after
+    /// the fingers left. Return true when used: the event then never reaches SwiftUI.
+    var onScroll: ((_ fingersRight: CGFloat, _ fingersDown: CGFloat, _ momentum: Bool, _ time: TimeInterval) -> Bool)?
+
+    /// Scrolls are handled here, before the view under the pointer gets them: the agenda's
+    /// scroll view would swallow a sideways swipe otherwise.
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .scrollWheel, let onScroll {
+            let natural = event.isDirectionInvertedFromDevice
+            let right = natural ? event.scrollingDeltaX : -event.scrollingDeltaX
+            let down = natural ? event.scrollingDeltaY : -event.scrollingDeltaY
+            if onScroll(right, down, !event.momentumPhase.isEmpty, event.timestamp) { return }
+        }
+        super.sendEvent(event)
+    }
+
     /// The panel pokes out above the screen on purpose (see `NotchMetrics.overhang`).
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
-/// Hosting view that reports hover, clicks and two-finger swipes to the controller.
+/// Hosting view that reports hover and clicks to the controller (swipes: `NotchPanel`).
 /// It has a fixed size (the canvas); the window around it only reveals the part the
 /// current state needs.
 final class NotchHostingView<Content: View>: NSHostingView<Content> {
     var onHover: ((Bool) -> Void)?
     /// Return true when the click was used (opening the notch) and must not reach SwiftUI.
     var onClick: (() -> Bool)?
-    /// Finger movement in points (right / down positive). Return true when used.
-    var onScroll: ((_ fingersRight: CGFloat, _ fingersDown: CGFloat, _ time: TimeInterval) -> Bool)?
     /// The notch outline (plus catch strip) in screen coordinates: hover tracks only
     /// this, not the shadow margin around it.
     var hoverRect: NSRect = .zero {
@@ -72,17 +86,6 @@ final class NotchHostingView<Content: View>: NSHostingView<Content> {
         if onClick?() == true { return }
         super.mouseDown(with: event)
     }
-
-    override func scrollWheel(with event: NSEvent) {
-        // Momentum after the fingers left the trackpad shouldn't open or close anything.
-        if event.momentumPhase.isEmpty {
-            let natural = event.isDirectionInvertedFromDevice
-            let right = natural ? event.scrollingDeltaX : -event.scrollingDeltaX
-            let down = natural ? event.scrollingDeltaY : -event.scrollingDeltaY
-            if onScroll?(right, down, event.timestamp) == true { return }
-        }
-        super.scrollWheel(with: event)
-    }
 }
 
 /// boring.notch-style interaction: hover makes the notch swell a little (with a
@@ -106,6 +109,13 @@ final class NotchController {
     private var scrollTotal: CGFloat = 0
     private var swipeTotal: CGFloat = 0
     private var lastScroll: TimeInterval = 0
+    /// Each gesture is either sideways (pages) or up/down (open, close, agenda), decided
+    /// by its first few points, so a vertical agenda scroll never turns into a page swipe.
+    private var swipeAxis: SwipeAxis?
+    private var axisProbe = CGSize.zero
+    private enum SwipeAxis { case sideways, vertical }
+    /// Mouse monitors while a page swipe left the pointer beside the (smaller) notch.
+    private var leaveWatch: [Any] = []
     private var closedAt = Date.distantPast
     /// Fires when the user opens the notch (used by the onboarding).
     var onOpen: (() -> Void)?
@@ -125,8 +135,8 @@ final class NotchController {
             self.open(byUser: true)
             return true
         }
-        host.onScroll = { [weak self] right, down, time in
-            self?.scrolled(right: right, down: down, at: time) ?? false
+        panel.onScroll = { [weak self] right, down, momentum, time in
+            self?.scrolled(right: right, down: down, momentum: momentum, at: time) ?? false
         }
         let container = NSView()
         container.addSubview(host)
@@ -177,6 +187,17 @@ final class NotchController {
         }
     }
 
+    /// Debug: feeds `count` synthetic trackpad scroll events (pixels per event) through the
+    /// panel, the same path real ones take.
+    func debugScroll(dx: Int32, dy: Int32, count: Int) {
+        for _ in 0..<count {
+            guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else { return }
+            cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            if let event = NSEvent(cgEvent: cg) { panel.sendEvent(event) }
+        }
+        Log.notch.info("debug scroll done: state \(String(describing: self.model.state)), page \(self.model.page.rawValue), watch \(self.leaveWatch.count)")
+    }
+
     /// A timebox started or ended: switch the page if the notch is open.
     func timeboxChanged() {
         guard model.state == .open else { return }
@@ -205,6 +226,7 @@ final class NotchController {
     }
 
     private func mouseExited() {
+        guard leaveWatch.isEmpty else { return } // the watch decides on the next move
         // Re-creating the tracking area (state change) can fire a stray exit.
         exitTask?.cancel()
         exitTask = Task { [weak self] in
@@ -218,11 +240,24 @@ final class NotchController {
         }
     }
 
-    private func scrolled(right: CGFloat, down: CGFloat, at time: TimeInterval) -> Bool {
-        if time - lastScroll > 0.35 { scrollTotal = 0; swipeTotal = 0 } // new gesture
+    private func scrolled(right: CGFloat, down: CGFloat, momentum: Bool, at time: TimeInterval) -> Bool {
+        // Momentum after the fingers left opens or closes nothing. After a page swipe it is
+        // swallowed, so it doesn't drift the agenda.
+        if momentum { return model.state == .open && swipeAxis == .sideways }
+        if time - lastScroll > 0.35 { // new gesture
+            scrollTotal = 0; swipeTotal = 0; swipeAxis = nil; axisProbe = .zero
+        }
         lastScroll = time
+        if swipeAxis == nil {
+            axisProbe.width += abs(right)
+            axisProbe.height += abs(down)
+            if axisProbe.width + axisProbe.height >= 4 {
+                swipeAxis = axisProbe.width > axisProbe.height ? .sideways : .vertical
+            }
+        }
         switch model.state {
         case .closed, .hovered:
+            guard swipeAxis != .sideways else { return true }
             scrollTotal += down
             if scrollTotal > 12 {
                 scrollTotal = 0
@@ -230,8 +265,9 @@ final class NotchController {
             }
             return true
         case .open:
-            // Sideways: switch pages (only with a timebox, otherwise there's one page).
-            if calendar.timebox != nil, abs(right) > abs(down) {
+            // Sideways: switch pages (only with a timebox, otherwise there's one page). Works
+            // anywhere on the notch, over the agenda too.
+            if calendar.timebox != nil, swipeAxis == .sideways {
                 swipeTotal += right
                 if abs(swipeTotal) > 40 {
                     let next: NotchPage = swipeTotal < 0 ? .overview : .focus
@@ -239,6 +275,7 @@ final class NotchController {
                     if next != model.page {
                         transition(to: .open, page: next)
                         Haptics.tap()
+                        if !mouseInside { watchForLeave() }
                     }
                 }
                 return true
@@ -272,13 +309,37 @@ final class NotchController {
                 let time = event.timestamp
                 MainActor.assumeIsolated {
                     guard let self, self.mouseInside else { return }
-                    _ = self.scrolled(right: right, down: down, at: time)
+                    _ = self.scrolled(right: right, down: down, momentum: false, at: time)
                 }
             }
         } else if !wanted, let monitor = scrollMonitor {
             NSEvent.removeMonitor(monitor)
             scrollMonitor = nil
         }
+    }
+
+    /// A page swipe can shrink the notch away from a resting pointer. No exit event comes
+    /// then, so wait for the pointer to move: on the notch it stays open, beside it it
+    /// closes like after any exit. Mouse events only, no permission needed.
+    private func watchForLeave() {
+        guard leaveWatch.isEmpty else { return }
+        let moved: @MainActor () -> Void = { [weak self] in
+            guard let self, !self.leaveWatch.isEmpty else { return }
+            self.stopLeaveWatch()
+            if !self.mouseInside { self.mouseExited() }
+        }
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged], handler: { _ in
+            MainActor.assumeIsolated { moved() }
+        }) { leaveWatch.append(global) }
+        if let local = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged], handler: { event in
+            MainActor.assumeIsolated { moved() }
+            return event
+        }) { leaveWatch.append(local) }
+    }
+
+    private func stopLeaveWatch() {
+        leaveWatch.forEach(NSEvent.removeMonitor)
+        leaveWatch = []
     }
 
     private var mouseInside: Bool {
@@ -328,6 +389,7 @@ final class NotchController {
         }
         host.hoverRect = hoverRect(for: state, page: newPage)
         updateScrollMonitor()
+        if state != .open { stopLeaveWatch() }
 
         // …and shrink it only once the shape has settled (the closing spring needs ~0.6 s).
         if union != new {

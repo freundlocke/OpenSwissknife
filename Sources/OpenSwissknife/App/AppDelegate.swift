@@ -134,6 +134,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "notch-open": notch?.open()
         case "notch-close": notch?.close()
         case "notch-close-hover": notch?.debugCloseIntoHover()
+        case "notch-scroll" where parts.count >= 4:
+            notch?.debugScroll(dx: Int32(parts[1]) ?? 0, dy: Int32(parts[2]) ?? 0, count: Int(parts[3]) ?? 1)
         case "clipboard": clipboardPanel?.show()
         case "clipboard-cmd":
             clipboardPanel?.show()
