@@ -69,15 +69,12 @@ enum MainAction: CaseIterable {
     case shelf, airDrop, copyPath, zip
 }
 
-/// What can sit on the four big tiles around the centre circle: things that work for any
-/// file. Arranged in Settings → Drop field; the order is top left, top right, bottom left,
-/// bottom right.
+/// What can sit on the big tiles around the centre circle: things that work for any file.
+/// Arranged in Settings → Drop field (`FieldArrangement`).
 enum FieldSlot: String, CaseIterable, Identifiable, Sendable {
     case shelf, airDrop, copyPath, zip, copy, move, terminal
 
     var id: Self { self }
-
-    static let defaults: [FieldSlot] = [.shelf, .airDrop, .copyPath, .zip]
 
     /// The Files tool behind a slot, so it isn't offered twice.
     var tool: DropTool? {
@@ -128,6 +125,86 @@ enum FieldSlot: String, CaseIterable, Identifiable, Sendable {
         case .zip: FieldItem(action: .main(.zip), label: files.only(.archive) ? "Unzip" : "ZIP", symbol: symbol)
         case .copy, .move, .terminal: FieldItem(action: .tool(tool ?? .copy), label: title, symbol: symbol)
         }
+    }
+}
+
+/// Which functions sit on the big tiles: a top and a bottom row with up to two each. A row
+/// with two splits into two tiles, a lone one spans the whole row, an empty row stays bare.
+/// At least one function is always on the field.
+struct FieldArrangement: Equatable, Sendable {
+    enum Side: Sendable { case leading, trailing }
+
+    private(set) var rows: [[FieldSlot]]
+
+    static let standard = FieldArrangement(rows: [[.shelf, .airDrop], [.copyPath, .zip]])
+
+    /// Cleans up whatever comes in: two rows, at most two per row, no repeats, not empty.
+    init(rows: [[FieldSlot]]) {
+        var seen = Set<FieldSlot>()
+        var clean: [[FieldSlot]] = []
+        for row in (rows + [[], []]).prefix(2) {
+            clean.append(Array(row.filter { seen.insert($0).inserted }.prefix(2)))
+        }
+        self.rows = clean.joined().isEmpty ? [[.shelf, .airDrop], [.copyPath, .zip]] : clean
+    }
+
+    /// From UserDefaults: rows of raw values, or the four slots 1.1.0 stored.
+    init(stored: [[String]]?, legacy: [String]?) {
+        if let stored {
+            self.init(rows: stored.map { $0.compactMap(FieldSlot.init(rawValue:)) })
+        } else if let legacy, legacy.count == 4 {
+            let slots = legacy.compactMap(FieldSlot.init(rawValue:))
+            self.init(rows: [Array(slots.prefix(2)), Array(slots.dropFirst(2))])
+        } else {
+            self = .standard
+        }
+    }
+
+    var all: [FieldSlot] { rows.flatMap { $0 } }
+    var raw: [[String]] { rows.map { $0.map(\.rawValue) } }
+    var canRemove: Bool { all.count > 1 }
+
+    func position(of slot: FieldSlot) -> (row: Int, index: Int)? {
+        for (r, row) in rows.enumerated() {
+            if let i = row.firstIndex(of: slot) { return (r, i) }
+        }
+        return nil
+    }
+
+    /// On a tile of a two-tile row: a function from another tile swaps places with it, a
+    /// new one replaces it.
+    mutating func replace(row: Int, index: Int, with slot: FieldSlot) {
+        guard rows.indices.contains(row), rows[row].indices.contains(index), rows[row][index] != slot else { return }
+        if let (r, i) = position(of: slot) {
+            rows[r][i] = rows[row][index]
+        }
+        rows[row][index] = slot
+    }
+
+    /// Beside a lone tile (or into an empty row): the row gets one more tile on that side.
+    mutating func insert(_ slot: FieldSlot, row: Int, side: Side) {
+        guard rows.indices.contains(row), rows[row] != [slot] else { return }
+        var next = self
+        next.take(slot)
+        guard next.rows[row].count < 2 else { return }
+        next.rows[row].insert(slot, at: side == .leading ? 0 : next.rows[row].count)
+        self = next
+    }
+
+    /// Into the first row with room: top first.
+    mutating func add(_ slot: FieldSlot) {
+        guard position(of: slot) == nil, let row = rows.firstIndex(where: { $0.count < 2 }) else { return }
+        rows[row].append(slot)
+    }
+
+    /// Off the field, unless it's the last one.
+    mutating func remove(_ slot: FieldSlot) {
+        guard canRemove else { return }
+        take(slot)
+    }
+
+    private mutating func take(_ slot: FieldSlot) {
+        for r in rows.indices { rows[r].removeAll { $0 == slot } }
     }
 }
 
@@ -444,7 +521,9 @@ struct FieldItem: Identifiable, Equatable {
 
 /// Everything the field shows for the files being dragged.
 struct FieldContent: Equatable {
-    var main: [FieldItem] = []
+    /// The big tiles, top row then bottom row (see `FieldArrangement`).
+    var rows: [[FieldItem]] = []
+    var main: [FieldItem] { rows.flatMap { $0 } }
     /// Advanced tiles, in groups that each start a new column.
     var groups: [[FieldItem]] = []
 
@@ -452,10 +531,10 @@ struct FieldContent: Equatable {
 
     @MainActor
     static func make(for files: DraggedFiles, settings: Settings) -> FieldContent {
-        let slots = settings.fieldSlots
-        let main = slots.map { $0.item(for: files) }
+        let arrangement = settings.fieldArrangement
+        let rows = arrangement.rows.map { $0.map { $0.item(for: files) } }
         // A Files tool on a big tile isn't offered again behind the ›.
-        let onTiles = Set(slots.compactMap(\.tool))
+        let onTiles = Set(arrangement.all.compactMap(\.tool))
 
         func tools(_ group: ToolGroup) -> [FieldItem] {
             group.tools
@@ -479,6 +558,6 @@ struct FieldContent: Equatable {
         for group in [ToolGroup.image, .pdf, .video, .audio] {
             groups.append(tools(group))
         }
-        return FieldContent(main: main, groups: groups.filter { !$0.isEmpty })
+        return FieldContent(rows: rows, groups: groups.filter { !$0.isEmpty })
     }
 }

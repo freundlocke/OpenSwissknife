@@ -80,24 +80,9 @@ final class Settings {
         didSet { defaults.set(onboardingDone, forKey: "onboardingDone") }
     }
 
-    /// The four big tiles of the drop field: top left, top right, bottom left, bottom right.
-    var fieldSlots: [FieldSlot] {
-        didSet { defaults.set(fieldSlots.map(\.rawValue), forKey: "fieldSlots") }
-    }
-
-    /// Puts `slot` on tile `index`. A slot that's already on another tile swaps places with
-    /// the one there; otherwise it replaces it.
-    func place(_ slot: FieldSlot, at index: Int) {
-        guard fieldSlots.indices.contains(index), fieldSlots[index] != slot else { return }
-        var slots = fieldSlots
-        if let from = slots.firstIndex(of: slot) { slots.swapAt(from, index) } else { slots[index] = slot }
-        fieldSlots = slots
-    }
-
-    /// Four different slots, or the defaults.
-    private static func validSlots(_ raw: [String]?) -> [FieldSlot] {
-        let slots = raw?.compactMap(FieldSlot.init(rawValue:)) ?? []
-        return slots.count == 4 && Set(slots).count == 4 ? slots : FieldSlot.defaults
+    /// The big tiles of the drop field, row by row.
+    var fieldArrangement: FieldArrangement {
+        didSet { defaults.set(fieldArrangement.raw, forKey: "fieldRows") }
     }
 
     /// Seconds the open notch waits after the pointer left before it closes.
@@ -156,7 +141,15 @@ final class Settings {
         clipboardShortcut = Shortcut(dictionary: defaults.dictionary(forKey: "clipboardShortcut"))
         shelfShortcut = Shortcut(dictionary: defaults.dictionary(forKey: "shelfShortcut"))
         notchShortcut = Shortcut(dictionary: defaults.dictionary(forKey: "notchShortcut"))
-        fieldSlots = Self.validSlots(defaults.stringArray(forKey: "fieldSlots"))
+        // 1.1.0 stored exactly four slots under "fieldSlots"; they become two rows of two.
+        fieldArrangement = FieldArrangement(
+            stored: defaults.array(forKey: "fieldRows") as? [[String]],
+            legacy: defaults.stringArray(forKey: "fieldSlots")
+        )
+        if defaults.object(forKey: "fieldSlots") != nil {
+            defaults.set(fieldArrangement.raw, forKey: "fieldRows")
+            defaults.removeObject(forKey: "fieldSlots")
+        }
     }
 
     /// Login item via SMAppService. The system owns this state, so it is read live.

@@ -48,7 +48,42 @@ enum FieldLayout {
     static var center: CGPoint { CGPoint(x: grid.midX, y: grid.midY) }
     static var stripRect: CGRect { CGRect(x: grid.maxX + gap, y: grid.minY, width: stripWidth, height: grid.height) }
 
-    /// Top left, top right, bottom left, bottom right.
+    /// A big tile: where it sits, and which half of its row (nil: it has the row to itself).
+    struct MainTile<Item> {
+        let item: Item
+        let rect: CGRect
+        let row: Int
+        let column: Int?
+    }
+
+    /// The big tiles for `rows`: two in a row sit side by side, a lone one spans the row.
+    /// `origin` is the grid's top left (the field's, or the editor's in Settings).
+    static func mainTiles<Item>(_ rows: [[Item]], origin: CGPoint = grid.origin) -> [MainTile<Item>] {
+        let width = tile.width * 2 + gap
+        var tiles: [MainTile<Item>] = []
+        for (r, row) in rows.prefix(2).enumerated() {
+            let y = origin.y + (r == 0 ? 0 : tile.height + gap)
+            if row.count == 1 {
+                tiles.append(MainTile(item: row[0], rect: CGRect(x: origin.x, y: y, width: width, height: tile.height), row: r, column: nil))
+            } else {
+                for (c, item) in row.prefix(2).enumerated() {
+                    let x = origin.x + (c == 0 ? 0 : tile.width + gap)
+                    tiles.append(MainTile(item: item, rect: CGRect(x: x, y: y, width: tile.width, height: tile.height), row: r, column: c))
+                }
+            }
+        }
+        return tiles
+    }
+
+    /// Nudges a tile's icon and label away from the centre circle; a lone tile has the
+    /// circle in the middle of its inner edge, so it moves further up or down.
+    static func contentOffset(row: Int, column: Int?) -> CGSize {
+        let x: CGFloat = column.map { $0 == 0 ? -4 : 4 } ?? 0
+        let y: CGFloat = column == nil ? 8 : 3
+        return CGSize(width: x, height: row == 0 ? -y : y)
+    }
+
+    /// Top left, top right, bottom left, bottom right (the standard 2×2 grid).
     static var mainRects: [CGRect] {
         let g = grid
         return [
@@ -106,8 +141,12 @@ enum FieldLayout {
         let dy = point.y - center.y
         if hypot(dx, dy) <= knockout { return .cancel }
         if grid.insetBy(dx: -gap, dy: -gap).contains(point) {
-            let index = (dy < 0 ? 0 : 2) + (dx < 0 ? 0 : 1)
-            return content.main.indices.contains(index) ? .item(content.main[index].id) : nil
+            let row = content.rows.indices.contains(dy < 0 ? 0 : 1) ? content.rows[dy < 0 ? 0 : 1] : []
+            switch row.count {
+            case 1: return .item(row[0].id)
+            case 2: return .item(row[dx < 0 ? 0 : 1].id)
+            default: return nil
+            }
         }
         guard expanded else { return nil }
         for entry in advancedRects(content.groups) where entry.rect.insetBy(dx: -gap / 2 - 1, dy: -gap / 2 - 1).contains(point) {
@@ -139,12 +178,12 @@ struct DropFieldView: View {
                 .frame(width: field.width + FieldLayout.feather * 2, height: field.height + FieldLayout.feather * 2)
                 .offset(x: field.minX - FieldLayout.feather, y: field.minY - FieldLayout.feather)
 
-            ForEach(Array(zip(content.main, FieldLayout.mainRects).enumerated()), id: \.element.0.id) { index, pair in
-                let (item, rect) = pair
+            ForEach(FieldLayout.mainTiles(content.rows), id: \.item.id) { tile in
+                let rect = tile.rect
                 FieldTile(
-                    item: item, big: true, highlighted: model.target == .item(item.id),
+                    item: tile.item, big: true, highlighted: model.target == .item(tile.item.id),
                     shape: MainTileShape(rect: rect, center: center, radius: Theme.radiusTile, knockout: FieldLayout.knockout),
-                    contentOffset: offset(for: index)
+                    contentOffset: FieldLayout.contentOffset(row: tile.row, column: tile.column)
                 )
                 .frame(width: rect.width, height: rect.height)
                 .offset(x: rect.minX, y: rect.minY)
@@ -184,11 +223,6 @@ struct DropFieldView: View {
         .scaleEffect(model.visible ? 1 : 0.86, anchor: UnitPoint(x: center.x / collapsed.width, y: center.y / collapsed.height))
         .opacity(model.visible ? 1 : 0)
         .foregroundStyle(Theme.text)
-    }
-
-    /// Nudges icon and label away from the centre circle.
-    private func offset(for index: Int) -> CGSize {
-        CGSize(width: index % 2 == 0 ? -4 : 4, height: index < 2 ? -3 : 3)
     }
 }
 

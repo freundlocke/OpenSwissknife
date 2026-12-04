@@ -365,15 +365,26 @@ struct SettingsView: View {
     }
 }
 
-/// The drop field's four big tiles, as a small copy of the real thing: drag a function from
-/// the list onto a tile, or one tile onto another to swap them.
+/// The drop field's big tiles, as a small copy of the real thing. Drag functions from the
+/// list onto the field and back off it; a lone function gets its whole row, and dropping
+/// one beside it splits the row again.
 private struct FieldLayoutEditor: View {
     @Bindable var settings: Settings
-    @State private var targeted: Int?
+    @State private var target: Target?
+    @State private var hovered: FieldSlot?
+
+    private enum Target: Hashable {
+        case tile(row: Int, index: Int)
+        case side(row: Int, side: FieldArrangement.Side)
+        case palette
+    }
 
     private static let tile = FieldLayout.tile
     private static let gap = Theme.gap
-    private static var center: CGPoint { CGPoint(x: tile.width + gap / 2, y: tile.height + gap / 2) }
+    private static let gridWidth = tile.width * 2 + gap
+    private static let center = CGPoint(x: gridWidth / 2, y: tile.height + gap / 2)
+
+    private var arrangement: FieldArrangement { settings.fieldArrangement }
 
     var body: some View {
         Tile(padding: 16) {
@@ -381,14 +392,14 @@ private struct FieldLayoutEditor: View {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("What sits where").font(.system(size: 14, weight: .medium))
-                        Text("Drag a function onto a tile. Drag one tile onto another to swap them.")
+                        Text("Drag functions onto the field and back off. Two share a row, a lone one gets the whole row. Clicking one in the list works too.")
                             .font(.system(size: 12))
                             .foregroundStyle(Theme.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 12)
-                    if settings.fieldSlots != FieldSlot.defaults {
-                        Button("Reset") { withAnimation(.snappy(duration: 0.25)) { settings.fieldSlots = FieldSlot.defaults } }
+                    if arrangement != .standard {
+                        Button("Reset") { change { $0 = .standard } }
                             .buttonStyle(.pill)
                             .transition(.opacity)
                     }
@@ -401,11 +412,13 @@ private struct FieldLayoutEditor: View {
         }
     }
 
-    /// The 2×2 grid around the centre circle, on a darker plate like the field's glass.
+    // MARK: Field
+
+    /// Two rows around the centre circle, on a darker plate like the field's glass.
     private var preview: some View {
         VStack(spacing: Self.gap) {
-            HStack(spacing: Self.gap) { slot(0); slot(1) }
-            HStack(spacing: Self.gap) { slot(2); slot(3) }
+            row(0)
+            row(1)
         }
         .overlay {
             ZStack {
@@ -421,14 +434,109 @@ private struct FieldLayoutEditor: View {
         .background(Theme.tile, in: RoundedRectangle(cornerRadius: Theme.radiusOuter, style: .continuous))
     }
 
-    private func slot(_ index: Int) -> some View {
-        let slot = settings.fieldSlots[index]
-        let size = Self.tile
-        let rect = CGRect(
-            x: index % 2 == 0 ? 0 : size.width + Self.gap, y: index < 2 ? 0 : size.height + Self.gap,
-            width: size.width, height: size.height
-        )
-        let highlighted = targeted == index
+    @ViewBuilder private func row(_ r: Int) -> some View {
+        let items = arrangement.rows[r]
+        Group {
+            switch items.count {
+            case 2:
+                HStack(spacing: Self.gap) {
+                    ForEach(Array(items.enumerated()), id: \.element) { index, slot in
+                        pairTile(row: r, index: index, slot: slot)
+                    }
+                }
+            case 1:
+                loneTile(row: r, slot: items[0])
+            default:
+                emptyRow(r)
+            }
+        }
+        .frame(width: Self.gridWidth, height: Self.tile.height)
+    }
+
+    /// One of two in a row: a function dropped here replaces it (or swaps with it).
+    private func pairTile(row r: Int, index: Int, slot: FieldSlot) -> some View {
+        face(slot, rect: rect(row: r, column: index), row: r, column: index, highlighted: target == .tile(row: r, index: index))
+            .contentShape(Rectangle())
+            .draggable(slot.rawValue) { chip(slot) }
+            .dropDestination(for: String.self) { items, _ in
+                guard let dropped = Self.slot(in: items) else { return false }
+                change { $0.replace(row: r, index: index, with: dropped) }
+                return true
+            } isTargeted: { track(.tile(row: r, index: index), $0) }
+            .overlay(alignment: .topTrailing) { removeButton(slot) }
+            .onHover { hover(slot, $0) }
+    }
+
+    /// Alone in its row: a function dropped on its left or right half lands on that side.
+    /// While one hovers there, the row already shows the split.
+    private func loneTile(row r: Int, slot: FieldSlot) -> some View {
+        let side: FieldArrangement.Side? = switch target {
+        case .side(row: r, side: let side): side
+        default: nil
+        }
+        return ZStack {
+            switch side {
+            case .leading?:
+                HStack(spacing: Self.gap) {
+                    placeholder(rect(row: r, column: 0))
+                    face(slot, rect: rect(row: r, column: 1), row: r, column: 1, highlighted: false)
+                }
+            case .trailing?:
+                HStack(spacing: Self.gap) {
+                    face(slot, rect: rect(row: r, column: 0), row: r, column: 0, highlighted: false)
+                    placeholder(rect(row: r, column: 1))
+                }
+            case nil:
+                face(slot, rect: rect(row: r, column: nil), row: r, column: nil, highlighted: false)
+            }
+        }
+        .animation(.snappy(duration: 0.22), value: side)
+        .overlay {
+            HStack(spacing: 0) {
+                sideZone(row: r, side: .leading, slot: slot)
+                sideZone(row: r, side: .trailing, slot: slot)
+            }
+        }
+        .overlay(alignment: .topTrailing) { removeButton(slot) }
+        .onHover { hover(slot, $0) }
+    }
+
+    private func sideZone(row r: Int, side: FieldArrangement.Side, slot: FieldSlot) -> some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .draggable(slot.rawValue) { chip(slot) }
+            .dropDestination(for: String.self) { items, _ in
+                guard let dropped = Self.slot(in: items), dropped != slot else { return false }
+                change { $0.insert(dropped, row: r, side: side) }
+                return true
+            } isTargeted: { track(.side(row: r, side: side), $0) }
+    }
+
+    /// A bare row: dashed, waiting for a function.
+    private func emptyRow(_ r: Int) -> some View {
+        let wide = rect(row: r, column: nil)
+        let targeted = target == .side(row: r, side: .trailing)
+        return ZStack {
+            if targeted {
+                placeholder(wide)
+            } else {
+                shape(wide).stroke(Theme.textSecondary.opacity(0.35), style: StrokeStyle(lineWidth: 1.5, dash: [4, 4]))
+                Text("Drop here")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.textSecondary)
+                    .offset(FieldLayout.contentOffset(row: r, column: nil))
+            }
+        }
+        .contentShape(Rectangle())
+        .dropDestination(for: String.self) { items, _ in
+            guard let dropped = Self.slot(in: items) else { return false }
+            change { $0.insert(dropped, row: r, side: .trailing) }
+            return true
+        } isTargeted: { track(.side(row: r, side: .trailing), $0) }
+    }
+
+    /// Icon over an uppercase label, like the field's tiles.
+    private func face(_ slot: FieldSlot, rect: CGRect, row: Int, column: Int?, highlighted: Bool) -> some View {
         let accent = Theme.accent
         return VStack(spacing: 7) {
             Image(systemName: slot.symbol)
@@ -442,33 +550,48 @@ private struct FieldLayoutEditor: View {
                 .opacity(highlighted ? 1 : 0.7)
         }
         .padding(.horizontal, 4)
-        // Nudged away from the centre circle, like in the field.
-        .offset(x: index % 2 == 0 ? -4 : 4, y: index < 2 ? -3 : 3)
+        .offset(FieldLayout.contentOffset(row: row, column: column))
         .foregroundStyle(highlighted ? Theme.onSolid(accent) : Theme.text)
-        .frame(width: size.width, height: size.height)
-        .background(
-            MainTileShape(rect: rect, center: Self.center, radius: Theme.radiusTile, knockout: FieldLayout.knockout)
-                .fill(highlighted ? Color(nsColor: accent) : Theme.tile)
-        )
-        .contentShape(Rectangle())
+        .frame(width: rect.width, height: rect.height)
+        .background(shape(rect).fill(highlighted ? Color(nsColor: accent) : Theme.tile))
         .scaleEffect(highlighted ? 1.04 : 1)
         .animation(.spring(response: 0.2, dampingFraction: 0.7), value: highlighted)
-        .draggable(slot.rawValue) { chip(slot) }
-        .dropDestination(for: String.self) { items, _ in
-            guard let raw = items.first, let dropped = FieldSlot(rawValue: raw) else { return false }
-            withAnimation(.snappy(duration: 0.25)) { settings.place(dropped, at: index) }
-            Haptics.tap()
-            return true
-        } isTargeted: { inside in
-            if inside { targeted = index } else if targeted == index { targeted = nil }
+    }
+
+    /// Where a dropped function will land.
+    private func placeholder(_ rect: CGRect) -> some View {
+        Image(systemName: "plus")
+            .font(.system(size: 18, weight: .medium))
+            .foregroundStyle(Theme.onSolid(Theme.accent))
+            .frame(width: rect.width, height: rect.height)
+            .background(shape(rect).fill(Theme.accentColor.opacity(0.85)))
+            .transition(.opacity.combined(with: .scale(scale: 0.9)))
+    }
+
+    @ViewBuilder private func removeButton(_ slot: FieldSlot) -> some View {
+        if hovered == slot, target == nil, arrangement.canRemove {
+            Button { change { $0.remove(slot) } } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(Theme.textInverse)
+                    .frame(width: 18, height: 18)
+                    .background(Theme.text, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .padding(6)
+            .help("Take it off the field")
+            .transition(.opacity)
         }
     }
 
-    /// Everything that can go on a tile; the ones already placed are marked.
+    // MARK: List
+
+    /// Everything that can go on the field. Click to put it on or take it off; drop a tile
+    /// here to take it off.
     private var palette: some View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(FieldSlot.allCases) { slot in
-                let placed = settings.fieldSlots.contains(slot)
+                let placed = arrangement.position(of: slot) != nil
                 HStack(spacing: 8) {
                     Image(systemName: slot.symbol)
                         .font(.system(size: 12, weight: .medium))
@@ -481,22 +604,67 @@ private struct FieldLayoutEditor: View {
                             .lineLimit(1)
                     }
                     Spacer(minLength: 4)
-                    if placed {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(Theme.accentColor)
-                    }
+                    Image(systemName: placed ? "checkmark.circle.fill" : "plus.circle")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(placed ? Theme.accentColor : Theme.textSecondary)
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 30)
                 .background(Theme.tile, in: RoundedRectangle(cornerRadius: Theme.radiusBlock - 2, style: .continuous))
-                .opacity(placed ? 0.6 : 1)
                 .contentShape(Rectangle())
+                .onTapGesture { change { placed ? $0.remove(slot) : $0.add(slot) } }
                 .draggable(slot.rawValue) { chip(slot) }
-                .help(placed ? "Already on a tile – drag it onto another to swap" : "Drag it onto a tile")
+                .help(placed ? "On the field – click or drag it here to take it off" : "Click to add, or drag it onto the field")
             }
         }
+        .padding(4)
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.radiusBlock + 2, style: .continuous)
+                .strokeBorder(Theme.accentColor, lineWidth: 2)
+                .opacity(target == .palette ? 1 : 0)
+        }
+        .dropDestination(for: String.self) { items, _ in
+            guard let dropped = Self.slot(in: items), arrangement.position(of: dropped) != nil else { return false }
+            change { $0.remove(dropped) }
+            return true
+        } isTargeted: { track(.palette, $0) }
         .frame(maxWidth: .infinity)
+    }
+
+    // MARK: Helpers
+
+    private func change(_ edit: (inout FieldArrangement) -> Void) {
+        var next = settings.fieldArrangement
+        edit(&next)
+        guard next != settings.fieldArrangement else { return }
+        hovered = nil
+        withAnimation(.snappy(duration: 0.28)) { settings.fieldArrangement = next }
+        Haptics.tap()
+    }
+
+    private func track(_ zone: Target, _ inside: Bool) {
+        if inside { target = zone } else if target == zone { target = nil }
+    }
+
+    private func hover(_ slot: FieldSlot, _ inside: Bool) {
+        withAnimation(.easeOut(duration: 0.12)) {
+            if inside { hovered = slot } else if hovered == slot { hovered = nil }
+        }
+    }
+
+    private static func slot(in items: [String]) -> FieldSlot? {
+        items.first.flatMap(FieldSlot.init(rawValue:))
+    }
+
+    /// In the editor's own grid: column nil is the whole row.
+    private func rect(row: Int, column: Int?) -> CGRect {
+        let y = row == 0 ? 0 : Self.tile.height + Self.gap
+        guard let column else { return CGRect(x: 0, y: y, width: Self.gridWidth, height: Self.tile.height) }
+        return CGRect(x: column == 0 ? 0 : Self.tile.width + Self.gap, y: y, width: Self.tile.width, height: Self.tile.height)
+    }
+
+    private func shape(_ rect: CGRect) -> MainTileShape {
+        MainTileShape(rect: rect, center: Self.center, radius: Theme.radiusTile, knockout: FieldLayout.knockout)
     }
 
     private func chip(_ slot: FieldSlot) -> some View {
