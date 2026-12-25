@@ -1,6 +1,7 @@
 import AppKit
 import ImageIO
 import Observation
+import QuickLookThumbnailing
 import UniformTypeIdentifiers
 
 enum ClipContent {
@@ -46,10 +47,39 @@ struct ClipItem: Identifiable {
         self.date = date
         self.source = source
     }
+
+    /// Back from disk; nil if the stored entry doesn't make sense any more.
+    @MainActor init?(restoring restored: ClipboardArchive.Restored) {
+        let clip = restored.clip
+        let content: ClipContent
+        switch clip.kind {
+        case .text:
+            guard let value = clip.value else { return nil }
+            content = .text(value)
+        case .link:
+            guard let value = clip.value, let url = URL(string: value) else { return nil }
+            content = .link(url)
+        case .color:
+            guard let value = clip.value, let color = ClipboardStore.parseHexColor(value) else { return nil }
+            content = .color(hex: value, color)
+        case .files:
+            let urls = (clip.paths ?? []).map { URL(fileURLWithPath: $0) }
+            guard !urls.isEmpty else { return nil }
+            content = .files(urls)
+        case .image:
+            guard let data = restored.imageData else { return nil }
+            let thumbnail = restored.thumbnail.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
+                ?? NSImage(data: data).map { ClipboardStore.thumbnail($0) }
+            guard let thumbnail else { return nil }
+            content = .image(thumbnail: thumbnail, data: data)
+        }
+        self.init(id: clip.id, content: content, date: clip.date, source: clip.source)
+    }
 }
 
 /// Watches the general pasteboard. The only polling in the app: one cheap integer
-/// comparison every 0.5 s, with tolerance so macOS can batch the wake-ups.
+/// comparison every 0.5 s, with tolerance so macOS can batch the wake-ups. The history is
+/// kept on disk (`ClipboardArchive`), so it's still there after a restart.
 @MainActor
 @Observable
 final class ClipboardStore {
@@ -69,6 +99,9 @@ final class ClipboardStore {
     @ObservationIgnored private let settings: Settings
     @ObservationIgnored private var lastChangeCount: Int
     @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var restored = false
+    /// A save waits a second, so a burst of copies is written once.
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
 
     init(settings: Settings) {
         self.settings = settings
@@ -76,12 +109,73 @@ final class ClipboardStore {
     }
 
     func start() {
+        guard timer == nil else { return }
         let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
         t.tolerance = 0.25
         RunLoop.main.add(t, forMode: .common)
         timer = t
+        // Switched back on: what was copied in the meantime stays unrecorded.
+        lastChangeCount = pasteboard.changeCount
+        guard !restored else { return }
+        restored = true
+        restore()
+    }
+
+    /// Switched off in the settings: no more polling, and a waiting save is written now.
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        if saveTask != nil { save() }
+    }
+
+    // MARK: - On disk
+
+    /// Reads the saved history in the background; anything copied in the meantime stays on top.
+    private func restore() {
+        guard settings.keepClipboardHistory else { return }
+        let maxAge = Self.maxAge
+        Task { [weak self] in
+            let restored = await Task.detached(priority: .utility) { ClipboardArchive.loadHistory(maxAge: maxAge) }.value
+            guard let self else { return }
+            let fresh = self.items
+            let old = restored.compactMap(ClipItem.init(restoring:))
+                .filter { item in !fresh.contains { $0.id == item.id || $0.content.isSame(as: item.content) } }
+            self.items = Array((fresh + old).prefix(Self.maxItems))
+            old.forEach(self.makePreview)
+            Log.clipboard.debug("restored \(old.count) items")
+        }
+    }
+
+    private func scheduleSave() {
+        guard settings.keepClipboardHistory else { return }
+        saveTask?.cancel()
+        saveTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            self?.save()
+        }
+    }
+
+    /// Writes the history now (in the background) – also right after the setting is turned on.
+    func save() {
+        saveTask?.cancel()
+        saveTask = nil
+        guard settings.keepClipboardHistory else { return }
+        ClipboardArchive.saveHistory(items.compactMap(ClipboardArchive.Clip.init))
+    }
+
+    /// Before quitting: a save that's still waiting is written, and the app waits for it.
+    func flush() {
+        if saveTask != nil { save() }
+        ClipboardArchive.drain()
+    }
+
+    /// Settings → Clipboard → Clear: forgets everything, here and on disk.
+    func clear() {
+        items.removeAll()
+        save()
     }
 
     /// Puts an item back on the pasteboard and moves it to the top ("set as first").
@@ -105,6 +199,7 @@ final class ClipboardStore {
         var moved = ClipItem(id: item.id, content: item.content, source: item.source)
         moved.preview = item.preview
         items.insert(moved, at: 0)
+        scheduleSave()
     }
 
     func copyFiles(_ urls: [URL]) {
@@ -129,17 +224,25 @@ final class ClipboardStore {
         items.removeAll { $0.content.isSame(as: content) }
         let item = ClipItem(content: content, source: frontmost?.localizedName)
         items.insert(item, at: 0)
-        if case .files(let urls) = content, let image = urls.first(where: Thumbnails.isImage) {
-            Task { [weak self] in
-                guard let preview = await Thumbnails.make(for: image),
-                      let self, let index = self.items.firstIndex(where: { $0.id == item.id }) else { return }
-                self.items[index].preview = preview
-            }
+        makePreview(item)
+        if settings.keepClipboardHistory, case .image(_, let data) = content {
+            ClipboardArchive.saveImage(data, id: item.id)
         }
         let cutoff = Date().addingTimeInterval(-Self.maxAge)
         items.removeAll { $0.date < cutoff }
         if items.count > Self.maxItems { items.removeLast(items.count - Self.maxItems) }
+        scheduleSave()
         Log.clipboard.debug("captured \(content.searchText.prefix(40), privacy: .private) from \(frontmost?.localizedName ?? "?") — \(self.items.count) items")
+    }
+
+    /// Copied image files get a picture for their card, made off the main thread.
+    private func makePreview(_ item: ClipItem) {
+        guard case .files(let urls) = item.content, let image = urls.first(where: Thumbnails.isImage) else { return }
+        Task { [weak self] in
+            guard let preview = await Thumbnails.make(for: image),
+                  let self, let index = self.items.firstIndex(where: { $0.id == item.id }) else { return }
+            self.items[index].preview = preview
+        }
     }
 
     private func readContent(types: [NSPasteboard.PasteboardType]) -> ClipContent? {
@@ -166,14 +269,14 @@ final class ClipboardStore {
         return nil
     }
 
-    private static func parseHexColor(_ s: String) -> NSColor? {
+    static func parseHexColor(_ s: String) -> NSColor? {
         let hex = s.hasPrefix("#") ? String(s.dropFirst()) : s
         guard s.hasPrefix("#"), hex.count == 6, let value = UInt32(hex, radix: 16) else { return nil }
         return NSColor(hex: value)
     }
 
     /// Keeps only a small preview in memory for display.
-    private static func thumbnail(_ image: NSImage, maxSide: CGFloat = 480) -> NSImage {
+    static func thumbnail(_ image: NSImage, maxSide: CGFloat = 480) -> NSImage {
         let size = image.size
         let scale = min(1, maxSide / max(size.width, size.height, 1))
         let target = NSSize(width: size.width * scale, height: size.height * scale)
@@ -185,42 +288,107 @@ final class ClipboardStore {
     }
 }
 
-/// Files dropped on the drop field's Shelf tile. They disappear 24 h after being added.
+/// Files dropped on the drop field's Shelf tile; what's dropped together stays together as
+/// one stack. They disappear 24 h after being added, and like the history they survive a
+/// restart (`ClipboardArchive`).
 @MainActor
 @Observable
 final class ShelfStore {
-    struct Item: Identifiable {
+    struct File: Identifiable {
         let id = UUID()
         let url: URL
-        let added: Date
         var preview: NSImage?
+        /// First page of a document, for the folder a stack is shown as.
+        var page: NSImage?
+    }
+
+    /// One drop: a single file or a stack.
+    struct Item: Identifiable {
+        let id: UUID
+        var files: [File]
+        let added: Date
+
+        var urls: [URL] { files.map(\.url) }
+        var isStack: Bool { files.count > 1 }
+
+        init(id: UUID = UUID(), urls: [URL], added: Date) {
+            self.id = id
+            files = urls.map { File(url: $0) }
+            self.added = added
+        }
     }
 
     static let lifetime: TimeInterval = 24 * 3600
 
     private(set) var items: [Item] = []
+    var fileCount: Int { items.reduce(0) { $0 + $1.files.count } }
+    @ObservationIgnored private let settings: Settings
+
+    init(settings: Settings) {
+        self.settings = settings
+        guard settings.keepClipboardHistory else { return }
+        // Entries of one stack share its id and sit next to each other.
+        for entry in ClipboardArchive.loadShelf(lifetime: Self.lifetime) {
+            let url = URL(fileURLWithPath: entry.path)
+            if let stack = entry.stack, items.last?.id == stack {
+                items[items.count - 1].files.append(File(url: url))
+            } else {
+                items.append(Item(id: entry.stack ?? UUID(), urls: [url], added: entry.added))
+            }
+        }
+        items.forEach(makePreviews)
+    }
 
     func add(_ urls: [URL]) {
         prune()
-        let existing = Set(items.map(\.url))
-        let new = urls.filter { !existing.contains($0) }.map { Item(url: $0, added: Date()) }
-        items.insert(contentsOf: new, at: 0)
-        for item in new where Thumbnails.isImage(item.url) {
-            Task { [weak self] in
-                guard let preview = await Thumbnails.make(for: item.url),
-                      let self, let index = self.items.firstIndex(where: { $0.id == item.id }) else { return }
-                self.items[index].preview = preview
-            }
-        }
+        var seen = Set<URL>()
+        let urls = urls.filter { seen.insert($0).inserted }
+        // Already there, just like this or inside a stack: nothing to do.
+        guard !urls.isEmpty, !items.contains(where: { seen.isSubset(of: $0.urls) }) else { return }
+        // Dropped together now, so they leave wherever they were parked before.
+        for index in items.indices { items[index].files.removeAll { seen.contains($0.url) } }
+        items.removeAll { $0.files.isEmpty }
+        let item = Item(urls: urls, added: Date())
+        items.insert(item, at: 0)
+        makePreviews(item)
+        save()
     }
 
     func remove(_ item: Item) {
         items.removeAll { $0.id == item.id }
+        save()
     }
 
     func prune() {
         let cutoff = Date().addingTimeInterval(-Self.lifetime)
+        let before = items.count
         items.removeAll { $0.added < cutoff }
+        if items.count != before { save() }
+    }
+
+    func save() {
+        guard settings.keepClipboardHistory else { return }
+        ClipboardArchive.saveShelf(items.flatMap { item in
+            item.files.map { ClipboardArchive.ShelfEntry(path: $0.url.path, added: item.added, stack: item.isStack ? item.id : nil) }
+        })
+    }
+
+    private func makePreviews(_ item: Item) {
+        for (position, file) in item.files.enumerated() {
+            let isImage = Thumbnails.isImage(file.url)
+            // Pages only show in a stack's folder, and only the first few files do.
+            guard isImage || (item.isStack && position < StackFolder.visibleFiles) else { continue }
+            Task { [weak self] in
+                guard let image = isImage ? await Thumbnails.make(for: file.url) : await Thumbnails.page(of: file.url),
+                      let self, let index = self.items.firstIndex(where: { $0.id == item.id }),
+                      let at = self.items[index].files.firstIndex(where: { $0.id == file.id }) else { return }
+                if isImage {
+                    self.items[index].files[at].preview = image
+                } else {
+                    self.items[index].files[at].page = image
+                }
+            }
+        }
     }
 }
 
@@ -230,6 +398,14 @@ enum Thumbnails {
 
     nonisolated static func isImage(_ url: URL) -> Bool {
         (try? url.resourceValues(forKeys: [.contentTypeKey]).contentType)?.conforms(to: .image) ?? false
+    }
+
+    /// What Quick Look shows for a document; nil if it only has the file's icon.
+    static func page(of url: URL) async -> NSImage? {
+        let request = QLThumbnailGenerator.Request(
+            fileAt: url, size: CGSize(width: 160, height: 216), scale: 2, representationTypes: .thumbnail
+        )
+        return try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).nsImage
     }
 
     static func make(for url: URL, maxPixel: Int = 640) async -> NSImage? {

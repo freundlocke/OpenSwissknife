@@ -15,6 +15,8 @@ final class ClipboardPanelModel {
     var selection = 0
     var board: Board = .history
     var focusToken = 0
+    /// Shelf stacks that are fanned out: their files follow as cards of their own.
+    var openStacks: Set<UUID> = []
     /// ⌘ held on its own: the cards show their ⌘1–9 shortcuts.
     var commandHeld = false
 
@@ -24,15 +26,17 @@ final class ClipboardPanelModel {
     }
 }
 
-/// Card shown in the popup: either a clip or a shelf file.
+/// Card shown in the popup: a clip, a shelf file or stack, or one file out of a stack.
 enum PopupCard: Identifiable {
     case clip(ClipItem)
     case shelf(ShelfStore.Item)
+    case shelfFile(ShelfStore.File, added: Date)
 
     var id: UUID {
         switch self {
         case .clip(let item): item.id
         case .shelf(let item): item.id
+        case .shelfFile(let file, _): file.id
         }
     }
 }
@@ -51,7 +55,18 @@ final class ClipboardPanel: NSPanel {
         isMovable = false
     }
 
-    override var canBecomeKey: Bool { true }
+    var takesKeys = true
+    override var canBecomeKey: Bool { takesKeys }
+
+    /// Hands the keyboard back right away instead of after the slide-out, so a quick ⌘V
+    /// reaches the app underneath. Only ordering out does that; the panel comes straight
+    /// back, unable to become key, and finishes its animation.
+    func releaseKeyboard() {
+        takesKeys = false
+        guard isKeyWindow else { return }
+        orderOut(nil)
+        orderFrontRegardless()
+    }
 }
 
 @MainActor
@@ -76,7 +91,8 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate {
         panel.contentView = NSHostingView(rootView: ClipboardView(
             model: model, store: store, shelf: shelf,
             cards: { [weak self] in self?.cards ?? [] },
-            activate: { [weak self] index in self?.activate(index) }
+            activate: { [weak self] index in self?.activate(index) },
+            toggleStack: { [weak self] id in self?.toggleStack(id) }
         ))
     }
 
@@ -112,6 +128,7 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate {
         frozenCards = nil
         model.query = ""
         model.selection = 0
+        model.openStacks = []
         model.focusToken += 1
         // Opened with ⌘⇧Y: ⇧ is still down, so the numbers wait until only ⌘ is left.
         model.commandHeld = ClipboardPanelModel.commandOnly(NSEvent.modifierFlags)
@@ -119,6 +136,7 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate {
 
         panel.setFrame(start, display: false)
         panel.alphaValue = 0
+        panel.takesKeys = true
         panel.makeKeyAndOrderFront(nil)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.34
@@ -138,6 +156,7 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = nil
         model.commandHeld = false
+        panel.releaseKeyboard()
 
         // Back the way it came: down towards where the show started, fading on the way.
         var end = panel.frame
@@ -185,16 +204,22 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate {
                 .filter { q.isEmpty || $0.content.searchText.lowercased().contains(q) || ($0.source?.lowercased().contains(q) ?? false) }
                 .map(PopupCard.clip)
         case .shelf:
-            return shelf.items
-                .filter { q.isEmpty || $0.url.lastPathComponent.lowercased().contains(q) }
-                .map(PopupCard.shelf)
+            // Searching looks through the stacks and shows the matching files themselves.
+            return shelf.items.flatMap { item -> [PopupCard] in
+                let files = item.files.map { PopupCard.shelfFile($0, added: item.added) }
+                guard q.isEmpty else {
+                    return zip(files, item.urls).filter { $1.lastPathComponent.lowercased().contains(q) }.map(\.0)
+                }
+                return [.shelf(item)] + (item.isStack && model.openStacks.contains(item.id) ? files : [])
+            }
         }
     }
 
     private func put(_ card: PopupCard) {
         switch card {
         case .clip(let item): store.copy(item)
-        case .shelf(let item): store.copyFiles([item.url])
+        case .shelf(let item): store.copyFiles(item.urls)
+        case .shelfFile(let file, _): store.copyFiles([file.url])
         }
     }
 
@@ -207,6 +232,21 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate {
         model.selection = index
         put(cards[index])
         hide()
+    }
+
+    /// Fans a stack out into its files, or closes it again. The stack itself stays selected.
+    private func toggleStack(_ id: UUID) {
+        guard isShown else { return }
+        withAnimation(.snappy(duration: 0.25)) {
+            if model.openStacks.remove(id) == nil { model.openStacks.insert(id) }
+            model.selection = cards.firstIndex { $0.id == id } ?? 0
+        }
+        Haptics.tap()
+    }
+
+    /// Debug: fans out (or closes) the first stack on the shelf.
+    func debugToggleStack() {
+        if let stack = shelf.items.first(where: \.isStack) { toggleStack(stack.id) }
     }
 
     // MARK: - Keyboard
@@ -249,6 +289,14 @@ final class ClipboardPanelController: NSObject, NSWindowDelegate {
             return true
         case 124: // →
             if command { switchBoard(1) } else { model.selection = min(max(cards.count - 1, 0), model.selection + 1) }
+            return true
+        case 125, 126: // ↓ fans the selected stack out, ↑ closes it (from one of its files, too)
+            guard model.board == .shelf, model.query.isEmpty, cards.indices.contains(model.selection) else { return false }
+            let selected = cards[model.selection].id
+            if let stack = shelf.items.first(where: { $0.isStack && ($0.id == selected || $0.files.contains { $0.id == selected }) }),
+               model.openStacks.contains(stack.id) == (keyCode == 126) {
+                toggleStack(stack.id)
+            }
             return true
         case 36, 76: // Return, Enter
             activate(model.selection)
