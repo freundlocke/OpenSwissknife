@@ -36,5 +36,6 @@ rm -rf "$DEST"
 ditto "$TMP/unpacked/OpenSwissknife.app" "$DEST"
 xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
 
-open "$DEST"
+# Right after quitting the old version, macOS sometimes refuses the first try (error -600).
+open "$DEST" 2>/dev/null || { sleep 2; open "$DEST"; }
 echo "✓ OpenSwissknife installed. It lives in the menu bar."
