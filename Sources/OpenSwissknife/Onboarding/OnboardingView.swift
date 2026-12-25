@@ -254,7 +254,7 @@ private struct PrivacyPage: View {
             )
             HStack(spacing: Theme.gap) {
                 promise(0, "lock.laptopcomputer", "All local",
-                        "Clipboard, shelf, calendar view and settings live only on this Mac. The clipboard history is gone when you quit.")
+                        "Clipboard, shelf, calendar view and settings live only on this Mac. History and shelf are saved there for you – switch that off anytime in Settings.")
                 promise(1, "wifi.slash", "Works offline",
                         "Converting, compressing, OCR, removing backgrounds: done on your Mac with Apple's own frameworks.")
                 promise(2, "eye.slash", "No tracking",

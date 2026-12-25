@@ -27,11 +27,29 @@ enum Theme {
     static let hoverSheen = dynamic(NSColor(white: 1, alpha: 0.3), NSColor(white: 1, alpha: 0.05))
     static let liftShadow = dynamic(NSColor(white: 0, alpha: 0.16), NSColor(white: 0, alpha: 0.4))
     static let notchShadow = dynamic(NSColor(white: 0, alpha: 0.2), NSColor(white: 0, alpha: 0.5))
-    static let alert = Color(nsColor: NSColor(hex: 0xE24B4A))
+    static let alertNS = NSColor(hex: 0xE24B4A)
+    static let alert = Color(nsColor: alertNS)
     /// The user's accent colour (Settings → Look): highlighted tiles, done states, switches,
     /// and timeboxes until the "Timebox" calendar exists. Views that read it redraw when it changes.
     @MainActor static var accent: NSColor { Accent.shared.color }
     @MainActor static var accentColor: Color { Color(nsColor: Accent.shared.color) }
+
+    // Folders for stacks on the shelf: a strong back, a lighter front; muted in dark mode.
+    // No blue, that's the default accent and marks the selection.
+    private static let folders: [(back: Color, front: Color)] = [
+        (dynamic(NSColor(hex: 0xD8D1C3), NSColor(hex: 0x5E594F)), dynamic(NSColor(hex: 0xECE7DC), NSColor(hex: 0x777063))),
+        (dynamic(NSColor(hex: 0xBFE3AC), NSColor(hex: 0x44703A)), dynamic(NSColor(hex: 0xDCEFD3), NSColor(hex: 0x568A4A))),
+        (dynamic(NSColor(hex: 0xFFBE98), NSColor(hex: 0x8A4B2C)), dynamic(NSColor(hex: 0xFFE0CE), NSColor(hex: 0xA75E3A))),
+        (dynamic(NSColor(hex: 0xF9B4CE), NSColor(hex: 0x8E3F60)), dynamic(NSColor(hex: 0xFCDCE8), NSColor(hex: 0xAA5076))),
+        (dynamic(NSColor(hex: 0xC2B2F7), NSColor(hex: 0x56479A)), dynamic(NSColor(hex: 0xE0D8FB), NSColor(hex: 0x6B5BB5))),
+        (dynamic(NSColor(hex: 0xF7DE5A), NSColor(hex: 0x857118)), dynamic(NSColor(hex: 0xFBF0A6), NSColor(hex: 0xA18B27))),
+    ]
+    static let folderRim = dynamic(NSColor(white: 1, alpha: 0.6), NSColor(white: 1, alpha: 0.16))
+
+    /// A stack keeps its colour, also after a restart.
+    static func folder(for id: UUID) -> (back: Color, front: Color) {
+        folders[Int(id.uuid.0) % folders.count]
+    }
 
     // Glass: the tint keeps text readable on any wallpaper, light enough that the
     // desktop still shines through.
@@ -188,6 +206,21 @@ enum Format {
         f.setLocalizedDateFormatFromTemplate("EEEdMMM")
         return f
     }()
+
+    /// A day after today: the weekday within a week, else the date.
+    static func shortDay(_ date: Date, from today: Date) -> String {
+        date.timeIntervalSince(today) < 7 * 86400 ? weekday.string(from: date) : dayMonth.string(from: date)
+    }
+
+    private static let weekday = english("EEE")
+    private static let dayMonth = english("dMMM")
+
+    private static func english(_ template: String) -> DateFormatter {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_GB")
+        f.setLocalizedDateFormatFromTemplate(template)
+        return f
+    }
 
     static func ago(_ date: Date, now: Date = Date()) -> String {
         let s = Int(now.timeIntervalSince(date))

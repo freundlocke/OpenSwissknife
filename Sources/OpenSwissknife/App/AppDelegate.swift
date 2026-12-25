@@ -4,9 +4,9 @@ import Carbon.HIToolbox
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settings = Settings()
-    private let calendar = CalendarService()
+    private lazy var calendar = CalendarService(settings: settings)
     private let pomodoro = PomodoroTimer()
-    private let shelf = ShelfStore()
+    private lazy var shelf = ShelfStore(settings: settings)
     private lazy var clipboard = ClipboardStore(settings: settings)
 
     private var statusItem: NSStatusItem?
@@ -24,13 +24,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         setUpStatusItem()
 
-        clipboard.start()
-        notch = NotchController(calendar: calendar, pomodoro: pomodoro, settings: settings)
         clipboardPanel = ClipboardPanelController(store: clipboard, shelf: shelf)
         dropField = DropFieldController(shelf: shelf, settings: settings)
-        dropField?.start()
 
-        registerHotKeys()
+        // Turned off: what's on disk goes. Turned on: the current state is written right away.
+        settings.onKeepClipboardHistoryChange = { [weak self] keep in
+            guard let self else { return }
+            if keep {
+                self.clipboard.save()
+                self.shelf.save()
+            } else {
+                ClipboardArchive.erase()
+            }
+        }
+
         settings.onShortcutsChange = { [weak self] in self?.registerHotKeys() }
         // The physical key behind "Y" depends on the layout, so follow layout switches.
         DistributedNotificationCenter.default().addObserver(
@@ -39,7 +46,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             MainActor.assumeIsolated { self?.registerHotKeys() }
         }
 
-        calendar.onTimeboxChange = { [weak self] state in self?.timeboxChanged(state) }
+        calendar.onTimeboxDue = { [weak self] in self?.notch?.nudge() }
+        calendar.onTimeboxChange = { [weak self] state, postponed in self?.timeboxChanged(state, postponed: postponed) }
 
         pomodoro.onPhaseChange = { [weak self] _ in
             NSSound(named: "Tink")?.play()
@@ -48,7 +56,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let onboarding = OnboardingController(settings: settings, calendar: calendar, pomodoro: pomodoro)
         onboarding.onFinish = { [weak self] in self?.notch?.peek() } // say hi once it's done
-        notch?.onOpen = { [weak onboarding] in onboarding?.firstSteps.notch = true }
         clipboardPanel?.onShow = { [weak onboarding] in onboarding?.firstSteps.clipboard = true }
         dropField?.onShow = { [weak onboarding] in onboarding?.firstSteps.field = true }
         self.onboarding = onboarding
@@ -56,16 +63,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsWindow = SettingsWindowController(
             settings: settings, calendar: calendar, pomodoro: pomodoro,
             replayTour: { [weak self] in self?.onboarding?.start(withIntro: true) },
-            replayIntro: { [weak self] in self?.onboarding?.replayIntro() }
+            replayIntro: { [weak self] in self?.onboarding?.replayIntro() },
+            clearClipboard: { [weak self] in self?.clipboard.clear() }
         )
 
         installDebugHooks()
 
-        // First launch: no system dialogs out of nowhere. The onboarding asks with context.
-        Task { await calendar.start(prompt: settings.onboardingDone) }
+        applyApps()
+        settings.onAppsChange = { [weak self] in self?.applyApps() }
         if !settings.onboardingDone {
             onboarding.start(withIntro: true)
         }
+    }
+
+    /// Starts and stops the three apps to match the switches in the settings: at launch and
+    /// on every flip, no restart needed. Off means off: no window, no hotkey, no monitor.
+    private func applyApps() {
+        if settings.isOn(.notch) {
+            if notch == nil {
+                let controller = NotchController(calendar: calendar, pomodoro: pomodoro, settings: settings)
+                controller.onOpen = { [weak self] in self?.onboarding?.firstSteps.notch = true }
+                notch = controller
+                // First launch: no system dialogs out of nowhere. The onboarding asks with context.
+                Task { await calendar.start(prompt: settings.onboardingDone) }
+            }
+        } else {
+            notch?.shutDown()
+            notch = nil
+            calendar.stop()
+            pomodoro.reset() // it lives in the notch
+            pomodoroFromTimebox = false
+        }
+        if settings.isOn(.clipboard) {
+            clipboard.start()
+        } else {
+            clipboardPanel?.hide()
+            clipboard.stop()
+        }
+        if settings.isOn(.field) { dropField?.start() } else { dropField?.stop() }
+        registerHotKeys()
+        Log.app.debug("apps off: \(self.settings.disabledApps.sorted(), privacy: .public)")
     }
 
     /// Clipboard (default ⌘⇧Y, Y looked up in the current layout) and, if recorded, the
@@ -78,16 +115,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         shelfHotKey = nil
         notchHotKey = nil
         guard !settings.recordingShortcut else { return }
-        let clipboardKey = settings.clipboardShortcut ?? .clipboardDefault
-        hotKey = HotKey(keyCode: clipboardKey.keyCode, modifiers: clipboardKey.modifiers) { [weak self] in
-            self?.clipboardPanel?.toggle()
-        }
-        if let shelfKey = settings.shelfShortcut, shelfKey != clipboardKey {
-            shelfHotKey = HotKey(keyCode: shelfKey.keyCode, modifiers: shelfKey.modifiers) { [weak self] in
-                self?.clipboardPanel?.toggleShelf()
+        var taken: [Shortcut] = []
+        if settings.isOn(.clipboard) {
+            let clipboardKey = settings.clipboardShortcut ?? .clipboardDefault
+            taken.append(clipboardKey)
+            hotKey = HotKey(keyCode: clipboardKey.keyCode, modifiers: clipboardKey.modifiers) { [weak self] in
+                self?.clipboardPanel?.toggle()
+            }
+            if let shelfKey = settings.shelfShortcut, shelfKey != clipboardKey {
+                taken.append(shelfKey)
+                shelfHotKey = HotKey(keyCode: shelfKey.keyCode, modifiers: shelfKey.modifiers) { [weak self] in
+                    self?.clipboardPanel?.toggleShelf()
+                }
             }
         }
-        if let notchKey = settings.notchShortcut, notchKey != clipboardKey, notchKey != settings.shelfShortcut {
+        if settings.isOn(.notch), let notchKey = settings.notchShortcut, !taken.contains(notchKey) {
             notchHotKey = HotKey(keyCode: notchKey.keyCode, modifiers: notchKey.modifiers) { [weak self] in
                 self?.notch?.toggle()
             }
@@ -95,7 +137,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// A timebox started or ended: peek with the notch and couple the Pomodoro.
-    private func timeboxChanged(_ state: TimeboxState?) {
+    private func timeboxChanged(_ state: TimeboxState?, postponed: Bool = false) {
+        guard settings.isOn(.notch) else { return }
         switch state {
         case .running:
             if settings.pomodoroFollowsTimebox, !pomodoro.isRunning, pomodoro.phase == .idle {
@@ -103,13 +146,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 pomodoroFromTimebox = true
             }
         case .ended, nil:
-            if pomodoroFromTimebox {
+            // Moved to later: the focus is over too, even a Pomodoro started by hand.
+            if pomodoroFromTimebox || (postponed && pomodoro.phase != .idle) {
                 pomodoro.reset()
-                pomodoroFromTimebox = false
             }
+            pomodoroFromTimebox = false
         }
         notch?.timeboxChanged()
-        if state != nil { notch?.peek() }
+        // Over: stays open longer, so the end isn't missed.
+        if case .ended = state { notch?.peek(for: 8) } else if state != nil { notch?.peek() }
+    }
+
+    /// Quitting, logging out or restarting: the last copies are written before the app goes.
+    func applicationWillTerminate(_ notification: Notification) {
+        clipboard.flush()
     }
 
     /// Opening the app again (Finder, Spotlight) while it runs shows the settings.
@@ -144,11 +194,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "notch-close-hover": notch?.debugCloseIntoHover()
         case "notch-scroll" where parts.count >= 4:
             notch?.debugScroll(dx: Int32(parts[1]) ?? 0, dy: Int32(parts[2]) ?? 0, count: Int(parts[3]) ?? 1)
+        case "reminders" where parts.count >= 2: notch?.debugExpandReminders(parts[1] == "expanded", picking: parts[1] == "lists")
+        case "todos-report": Task { await calendar.debugReport() }
+        case "todos" where parts.count >= 2: calendar.debugTodos(Int(parts[1]) ?? 0)
         case "clipboard": clipboardPanel?.show()
+        case "app" where parts.count >= 3:
+            if let app = ToolIcon.Tool(rawValue: parts[1]) { settings.setOn(app, parts[2] == "on") }
+        case "shelf": clipboardPanel?.show(board: .shelf)
+        case "shelf-stack": clipboardPanel?.debugToggleStack()
         case "clipboard-cmd":
             clipboardPanel?.show()
             clipboardPanel?.debugCommandHeld(true)
         case "settings": settingsWindow?.show(tab: parts.count > 1 ? SettingsTab.allCases.first { "\($0)" == parts[1] } : nil)
+        case "render-advanced" where parts.count >= 2:
+            SettingsWindowController.debugRenderAdvanced(settings: settings, to: URL(fileURLWithPath: parts[1]))
         case "onboarding" where parts.count >= 2:
             if let page = OnboardingPage.allCases.first(where: { "\($0)" == parts[1] }) { onboarding?.debugShow(page) }
         case "timebox" where parts.count >= 2:
@@ -213,9 +272,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Just the essentials; everything else lives in the notch and the settings.
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        add(menu, "Open clipboard", #selector(openClipboard), shortcut: settings.clipboardShortcut ?? .clipboardDefault)
-        add(menu, "Open shelf", #selector(openShelf), shortcut: settings.shelfShortcut)
-        menu.addItem(.separator())
+        if settings.isOn(.clipboard) {
+            add(menu, "Open clipboard", #selector(openClipboard), shortcut: settings.clipboardShortcut ?? .clipboardDefault)
+            add(menu, "Open shelf", #selector(openShelf), shortcut: settings.shelfShortcut)
+            menu.addItem(.separator())
+        }
         add(menu, "Settings …", #selector(openSettings), key: ",")
         add(menu, "Bye! (Quit)", #selector(NSApplication.terminate(_:)), key: "q", target: NSApp)
     }

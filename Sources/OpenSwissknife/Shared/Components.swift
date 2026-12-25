@@ -200,7 +200,7 @@ struct DonePill: View {
 
 /// Square icon tile in the app's three tool colours.
 struct ToolIcon: View {
-    enum Tool: Hashable { case notch, clipboard, field }
+    enum Tool: String, Hashable, CaseIterable { case notch, clipboard, field }
     let tool: Tool
     var size: CGFloat = 44
 
@@ -262,13 +262,13 @@ struct ToolGlyph: View {
 
 extension View {
     /// The tile rises a little with a soft shadow while the pointer is over it.
-    func hoverLift(cornerRadius: CGFloat = Theme.radiusTile, enabled: Bool = true, subtle: Bool = false) -> some View {
-        modifier(HoverLift(cornerRadius: cornerRadius, enabled: enabled, subtle: subtle))
+    func hoverLift(in shape: some Shape = RoundedRectangle(cornerRadius: Theme.radiusTile, style: .continuous), enabled: Bool = true, subtle: Bool = false) -> some View {
+        modifier(HoverLift(shape: AnyShape(shape), enabled: enabled, subtle: subtle))
     }
 }
 
 struct HoverLift: ViewModifier {
-    let cornerRadius: CGFloat
+    let shape: AnyShape
     let enabled: Bool
     /// Notch tiles: a hint of lift instead of the full effect.
     var subtle = false
@@ -276,10 +276,10 @@ struct HoverLift: ViewModifier {
 
     func body(content: Content) -> some View {
         let lifted = hovering && enabled
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         content
+            .environment(\.isLifted, lifted)
             .overlay { shape.fill(Theme.hoverSheen).opacity(lifted ? (subtle ? 0.5 : 1) : 0).allowsHitTesting(false) }
-            .background { LiftShadow(cornerRadius: cornerRadius, lifted: lifted, subtle: subtle) }
+            .background { LiftShadow(shape: shape, lifted: lifted, subtle: subtle) }
             .scaleEffect(lifted ? (subtle ? 1.006 : 1.015) : 1)
             .offset(y: lifted ? (subtle ? -1 : -2) : 0)
             .animation(.spring(response: 0.3, dampingFraction: 0.78), value: lifted)
@@ -289,30 +289,41 @@ struct HoverLift: ViewModifier {
     }
 }
 
+// Written out: the `@Entry` macro needs Xcode, the Command Line Tools don't have it.
+private struct LiftedKey: EnvironmentKey { static let defaultValue = false }
+
+extension EnvironmentValues {
+    /// Inside `.hoverLift()`: the pointer is over the tile.
+    var isLifted: Bool {
+        get { self[LiftedKey.self] }
+        set { self[LiftedKey.self] = newValue }
+    }
+}
+
 /// Shadow drawn only outside the tile: the tiles are translucent, a plain shadow would
 /// shine through them and darken the tile itself.
 private struct LiftShadow: View {
-    let cornerRadius: CGFloat
+    let shape: AnyShape
     let lifted: Bool
     var subtle = false
 
     var body: some View {
-        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        shape
             .fill(.black)
             .shadow(color: Theme.liftShadow, radius: lifted ? (subtle ? 7 : 12) : 2, y: lifted ? (subtle ? 3 : 6) : 0)
             .opacity(lifted ? (subtle ? 0.6 : 1) : 0)
-            .mask { OutsideOf(cornerRadius: cornerRadius).fill(style: FillStyle(eoFill: true)) }
+            .mask { OutsideOf(shape: shape).fill(style: FillStyle(eoFill: true)) }
             .allowsHitTesting(false)
     }
 }
 
-/// A generous frame around a rounded rect with the rect itself cut out (even-odd fill).
+/// A generous frame around a shape with the shape itself cut out (even-odd fill).
 private struct OutsideOf: Shape {
-    let cornerRadius: CGFloat
+    let shape: AnyShape
 
     func path(in rect: CGRect) -> Path {
         var path = Path(rect.insetBy(dx: -48, dy: -48))
-        path.addRoundedRect(in: rect, cornerSize: CGSize(width: cornerRadius, height: cornerRadius), style: .continuous)
+        path.addPath(shape.path(in: rect))
         return path
     }
 }
@@ -337,12 +348,23 @@ struct HoverTracker: NSViewRepresentable {
         private var area: NSTrackingArea?
         private var inside = false
 
+        /// Exactly this view's bounds, not `.inVisibleRect`: since macOS 14 the visible rect
+        /// reaches past the view (rows lit up their neighbours), and in SwiftUI's containers
+        /// it can lag behind (rows added later never reacted).
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
+            guard area?.rect != bounds else { return }
             if let area { removeTrackingArea(area) }
-            let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+            var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .activeAlways]
+            if inside { options.insert(.assumeInside) } // or the exit never comes
+            let area = NSTrackingArea(rect: bounds, options: options, owner: self, userInfo: nil)
             addTrackingArea(area)
             self.area = area
+        }
+
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            updateTrackingAreas()
         }
 
         override func mouseEntered(with event: NSEvent) { set(true) }
@@ -373,6 +395,88 @@ struct HoverTracker: NSViewRepresentable {
         }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil } // never steals clicks
+    }
+}
+
+/// Where the pointer is inside this view (top left origin, nil = not on it), for hover over
+/// many small rows. A tracking area per row lost rows: the tile lifts while the pointer moves
+/// in, every row's area moves along frame by frame, and AppKit drops some enter events. This
+/// watches the pointer itself and measures against the geometry of that very moment. Mouse
+/// events only (no permission needed), and only while the view is in a visible window.
+struct PointerTracker: NSViewRepresentable {
+    let onMove: (CGPoint?) -> Void
+
+    func makeNSView(context: Context) -> TrackingView {
+        let view = TrackingView()
+        view.onMove = onMove
+        return view
+    }
+
+    func updateNSView(_ nsView: TrackingView, context: Context) {
+        nsView.onMove = onMove
+    }
+
+    static func dismantleNSView(_ nsView: TrackingView, coordinator: ()) {
+        nsView.stop()
+    }
+
+    final class TrackingView: NSView {
+        var onMove: ((CGPoint?) -> Void)?
+        private var monitors: [Any] = []
+        private var last: CGPoint?
+
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil } // never steals clicks
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stop()
+            guard let window else { return }
+            // Moves over a panel of an inactive app reach us or the app below, so watch both.
+            window.acceptsMouseMovedEvents = true
+            let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged]
+            if let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] _ in
+                MainActor.assumeIsolated { self?.update() }
+            }) { monitors.append(global) }
+            if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] event in
+                MainActor.assumeIsolated { self?.update() }
+                return event
+            }) { monitors.append(local) }
+            // Rows also move under a resting pointer when the list scrolls.
+            if let clip = enclosingScrollView?.contentView {
+                clip.postsBoundsChangedNotifications = true
+                NotificationCenter.default.addObserver(self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: clip)
+            }
+            update()
+        }
+
+        override func layout() {
+            super.layout()
+            update()
+        }
+
+        func stop() {
+            monitors.forEach(NSEvent.removeMonitor)
+            monitors = []
+            NotificationCenter.default.removeObserver(self)
+        }
+
+        @objc private func scrolled() { update() }
+
+        private func update() {
+            var point: CGPoint?
+            if let window, window.isVisible {
+                let mouse = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+                let local = convert(mouse, from: nil)
+                // Scrolled out of sight doesn't count.
+                let shown = enclosingScrollView.map { $0.convert($0.bounds, to: nil).contains(mouse) } ?? true
+                if shown, bounds.contains(local) { point = local }
+            }
+            guard point != last else { return }
+            last = point
+            // Not from inside a layout pass: the callback changes SwiftUI state.
+            DispatchQueue.main.async { [weak self] in self?.onMove?(point) }
+        }
     }
 }
 

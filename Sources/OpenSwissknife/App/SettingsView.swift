@@ -9,20 +9,34 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let pomodoro: PomodoroTimer
     private let replayTour: () -> Void
     private let replayIntro: () -> Void
+    private let clearClipboard: () -> Void
     private var window: GlassWindow?
 
     init(
         settings: Settings, calendar: CalendarService, pomodoro: PomodoroTimer,
-        replayTour: @escaping () -> Void, replayIntro: @escaping () -> Void
+        replayTour: @escaping () -> Void, replayIntro: @escaping () -> Void, clearClipboard: @escaping () -> Void
     ) {
         self.settings = settings
         self.calendar = calendar
         self.pomodoro = pomodoro
         self.replayTour = replayTour
         self.replayIntro = replayIntro
+        self.clearClipboard = clearClipboard
     }
 
     /// `tab` opens a fresh window on that tab; nil keeps an open window as it is.
+    /// Debug: the Advanced editor as a PNG (it sits too far down for a window snapshot).
+    static func debugRenderAdvanced(settings: Settings, to url: URL) {
+        let renderer = ImageRenderer(content: AdvancedEditor(settings: settings)
+            .frame(width: 572)
+            .padding(24)
+            .background(Color(white: 0.11))
+            .environment(\.colorScheme, .dark))
+        renderer.scale = 2
+        guard let image = renderer.cgImage else { return }
+        try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?.write(to: url)
+    }
+
     func show(tab: SettingsTab? = nil) {
         if tab != nil { window?.close() }
         if window == nil {
@@ -36,7 +50,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                     replayIntro: { [weak self] in
                         self?.window?.close()
                         self?.replayIntro()
-                    }
+                    },
+                    clearClipboard: clearClipboard
                 )
             }
             window.delegate = self
@@ -84,8 +99,10 @@ struct SettingsView: View {
     let pomodoro: PomodoroTimer
     let replayTour: () -> Void
     let replayIntro: () -> Void
+    let clearClipboard: () -> Void
 
     @State private var tab: SettingsTab
+    @State private var cleared = false
     @State private var launchAtLogin = false
     @State private var copied = false
     @State private var timeboxFailed = false
@@ -93,13 +110,14 @@ struct SettingsView: View {
 
     init(
         settings: Settings, calendar: CalendarService, pomodoro: PomodoroTimer, initialTab: SettingsTab = .general,
-        replayTour: @escaping () -> Void, replayIntro: @escaping () -> Void
+        replayTour: @escaping () -> Void, replayIntro: @escaping () -> Void, clearClipboard: @escaping () -> Void
     ) {
         self.settings = settings
         self.calendar = calendar
         self.pomodoro = pomodoro
         self.replayTour = replayTour
         self.replayIntro = replayIntro
+        self.clearClipboard = clearClipboard
         _tab = State(initialValue: initialTab)
     }
 
@@ -141,18 +159,31 @@ struct SettingsView: View {
         HStack(spacing: 2) {
             ForEach(SettingsTab.allCases) { item in
                 let selected = item == tab
-                HStack(spacing: 8) {
+                let off = item.tool.map { !settings.isOn($0) } ?? false
+                HStack(spacing: 7) {
                     if let tool = item.tool {
-                        ToolIcon(tool: tool, size: 20)
+                        ToolIcon(tool: tool, size: 20).opacity(off ? 0.4 : 1)
                     } else {
                         Image(systemName: "gearshape")
                             .font(.system(size: 13, weight: .medium))
                             .frame(width: 20, height: 20)
                     }
                     Text(item.rawValue).font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .opacity(off ? 0.55 : 1)
+                    if let tool = item.tool {
+                        Spacer(minLength: 0)
+                        Toggle(item.rawValue, isOn: isOn(tool))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                            .help(off ? "Switch it on" : "Switch it off")
+                    }
                 }
-                .padding(.horizontal, 12)
-                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 10)
+                // The tools share what General leaves: they need room for their switch.
+                .frame(maxWidth: item.tool == nil ? nil : .infinity)
                 .frame(height: 36)
                 .foregroundStyle(selected ? Theme.onSelection : Theme.text)
                 .background {
@@ -168,6 +199,26 @@ struct SettingsView: View {
         }
         .padding(4)
         .background(Theme.tile, in: RoundedRectangle(cornerRadius: Theme.radiusTile, style: .continuous))
+    }
+
+    private func isOn(_ tool: ToolIcon.Tool) -> Binding<Bool> {
+        Binding { settings.isOn(tool) } set: { on in
+            withAnimation(.snappy(duration: 0.2)) { settings.setOn(tool, on) }
+        }
+    }
+
+    /// First thing on a switched-off tool's tab.
+    @ViewBuilder private func offNote(_ tool: ToolIcon.Tool, _ detail: String) -> some View {
+        if !settings.isOn(tool) {
+            Tile {
+                HStack {
+                    label("Taking a nap", detail)
+                    Spacer(minLength: 12)
+                    Button("Wake it up") { isOn(tool).wrappedValue = true }.buttonStyle(.pillProminent)
+                }
+            }
+            .padding(.top, 16)
+        }
     }
 
     // MARK: General
@@ -224,6 +275,7 @@ struct SettingsView: View {
     // MARK: Notch
 
     @ViewBuilder private var notch: some View {
+        offNote(.notch, "The notch is off: no agenda, no timeboxes, no Pomodoro.")
         section("Notch")
         Tile {
             VStack(alignment: .leading, spacing: 12) {
@@ -240,6 +292,29 @@ struct SettingsView: View {
             }
         }
 
+        section("To-dos")
+        Tile {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    label("Which ones?", "Overdue ones always tag along. All brings the ones without a date, too.")
+                    Spacer(minLength: 12)
+                    PillPicker(selection: $settings.todoScope, options: TodoScope.allCases, label: \.label)
+                }
+                SwitchRow(
+                    title: "Today's with a time, too", detail: "Off: they're only in the agenda.",
+                    isOn: $settings.timedTodosInList
+                )
+            }
+        }
+        if !calendar.reminderLists.isEmpty {
+            Tile {
+                VStack(alignment: .leading, spacing: 10) {
+                    label("Lists", "All of them, or just the ones you pick. Works right in the notch, too.")
+                    ReminderListPicker(calendar: calendar)
+                }
+            }
+        }
+
         section("Calendar, Reminders & Timeboxes")
         PermissionRow(
             symbol: "calendar", title: "Calendar", detail: "Your events, in your calendar colors",
@@ -252,7 +327,7 @@ struct SettingsView: View {
         Tile {
             VStack(alignment: .leading, spacing: 6) {
                 Text("How timeboxes work").font(.system(size: 14, weight: .medium))
-                Text("A timebox is a date with yourself: an event in your “Timebox” calendar. Start one right in the notch – hover a reminder under Today and hit the timer – or plan blocks in Calendar, also on your iPhone. While one runs, the notch opens on a focus view with the time left, ✓ and +15. Swipe sideways with two fingers for everything else.")
+                Text("A timebox is a date with yourself: an event in your “Timebox” calendar. Start one right in the notch – hover a to-do and hit the timer – or plan blocks in Calendar, also on your iPhone. While one runs, the notch opens on a focus view with the time left, ✓ and +15. Swipe sideways with two fingers for everything else.")
                     .font(.system(size: 12))
                     .foregroundStyle(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -284,6 +359,7 @@ struct SettingsView: View {
     // MARK: Clipboard
 
     @ViewBuilder private var clipboard: some View {
+        offNote(.clipboard, "The clipboard is off: nothing gets recorded, and the Shelf tile leaves the drop field. What's saved stays.")
         section("Shortcuts")
         Tile {
             VStack(alignment: .leading, spacing: 12) {
@@ -300,6 +376,27 @@ struct SettingsView: View {
             }
         }
 
+        section("History")
+        Tile {
+            SwitchRow(
+                title: "Keep it after a restart",
+                detail: "History (7 days) and shelf (24 hours) are saved on this Mac, only for you. Off: gone when you quit.",
+                isOn: $settings.keepClipboardHistory
+            )
+        }
+        Tile {
+            HStack {
+                label("Clear history", cleared ? "Poof – all gone. Fresh start!" : "Forgets everything you copied, here and on disk.")
+                Spacer(minLength: 12)
+                Button("Clear") {
+                    clearClipboard()
+                    withAnimation(.snappy(duration: 0.2)) { cleared = true }
+                    Haptics.tap()
+                }
+                .buttonStyle(.pill)
+            }
+        }
+
         section("Exceptions")
         AppListTile(
             title: "The clipboard forgets everything here",
@@ -311,6 +408,7 @@ struct SettingsView: View {
     // MARK: Drop field
 
     @ViewBuilder private var field: some View {
+        offNote(.field, "The drop field is off: drag away, nothing pops up.")
         section("Drop field")
         Tile {
             HStack {
@@ -324,14 +422,7 @@ struct SettingsView: View {
         FieldLayoutEditor(settings: settings)
 
         section("Advanced")
-        Text("Extra tools behind the › on the right of the drop field. Only the ones that fit what you drag show up: image tools for images, video tools for videos and so on.")
-            .font(.system(size: 12))
-            .foregroundStyle(Theme.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.bottom, 6)
-        ForEach(ToolGroup.allCases) { group in
-            AdvancedGroupTile(group: group, settings: settings)
-        }
+        AdvancedEditor(settings: settings)
 
         section("Exceptions")
         AppListTile(
@@ -677,44 +768,135 @@ private struct FieldLayoutEditor: View {
     }
 }
 
-/// One group of advanced drop-field tools: a switch per tool, two columns.
-private struct AdvancedGroupTile: View {
-    let group: ToolGroup
-    let settings: Settings
+/// The tools behind the ›, laid out like the field shows them: a block of columns per
+/// group, three tiles to a column, blocks left to right in the order of the list. Drag a
+/// tile onto another to take its place, onto "Off" to switch it off and back to switch it
+/// on; drag a group by its handle onto another to swap their places.
+private struct AdvancedEditor: View {
+    @Bindable var settings: Settings
+    @State private var target: Target?
+    @State private var hovered: DropTool?
+
+    private enum Target: Hashable {
+        case tool(DropTool), empty(ToolGroup), off(ToolGroup), group(ToolGroup)
+    }
+
+    private static let tile = FieldLayout.small
+    private static let gap = Theme.gap
+    private static let rows = FieldLayout.rows
 
     var body: some View {
-        let tools = group.tools
-        let on = tools.filter(settings.isEnabled).count
-        Tile {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
-                    Image(systemName: group.symbol)
-                        .font(.system(size: 14, weight: .medium))
-                        .frame(width: 30, height: 30)
-                        .background(Theme.tile, in: RoundedRectangle(cornerRadius: Theme.radiusBlock, style: .continuous))
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(group.title).font(.system(size: 14, weight: .medium))
-                        Text("\(on) of \(tools.count) on")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.textSecondary)
-                            .contentTransition(.numericText())
-                    }
-                    Spacer()
-                    Button(on == tools.count ? "All off" : "All on") {
-                        let enable = on < tools.count
-                        withAnimation(.snappy(duration: 0.2)) { tools.forEach { settings.setEnabled($0, enable) } }
+        VStack(alignment: .leading, spacing: Theme.gap) {
+            HStack(alignment: .top) {
+                Text("Extra tools behind the ›, first group closest to the grid. Only the ones that fit what you drag show up. Drag tiles to reorder, onto Off to switch them off – and groups by their handle.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 12)
+                if settings.toolOrder != .standard || !settings.disabledTools.isEmpty {
+                    Button("Reset") {
+                        change {
+                            settings.toolOrder = .standard
+                            settings.disabledTools = []
+                        }
                     }
                     .buttonStyle(.pill)
+                    .help("Default order, everything on")
+                    .transition(.opacity)
                 }
-                Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 12) {
-                    ForEach(Array(stride(from: 0, to: tools.count, by: 2)), id: \.self) { index in
-                        GridRow(alignment: .top) {
-                            toolSwitch(tools[index])
-                            if index + 1 < tools.count {
-                                toolSwitch(tools[index + 1])
-                            } else {
-                                Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
-                            }
+            }
+            .padding(.bottom, 4)
+            ForEach(settings.toolOrder.groups) { group in
+                groupTile(group)
+            }
+        }
+    }
+
+    // MARK: Group
+
+    private func groupTile(_ group: ToolGroup) -> some View {
+        let all = settings.toolOrder.tools(in: group)
+        let on = all.filter(settings.isEnabled)
+        let off = all.filter { !settings.isEnabled($0) }
+        return Tile {
+            VStack(alignment: .leading, spacing: 12) {
+                header(group, on: on.count, total: all.count)
+                HStack(alignment: .top, spacing: 14) {
+                    columns(group, on)
+                    offShelf(group, off)
+                }
+            }
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: Theme.radiusTile, style: .continuous)
+                .strokeBorder(Theme.accentColor, lineWidth: 2)
+                .opacity(target == .group(group) ? 1 : 0)
+        }
+    }
+
+    /// The handle: drag it onto another group's header to swap places.
+    private func header(_ group: ToolGroup, on: Int, total: Int) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.textSecondary)
+                .frame(width: 14)
+            Image(systemName: group.symbol)
+                .font(.system(size: 14, weight: .medium))
+                .frame(width: 30, height: 30)
+                .background(Theme.tile, in: RoundedRectangle(cornerRadius: Theme.radiusBlock, style: .continuous))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(group.title).font(.system(size: 14, weight: .medium))
+                Text("\(on) of \(total) on")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.textSecondary)
+                    .contentTransition(.numericText())
+            }
+            Spacer()
+            Button(on == total ? "All off" : "All on") {
+                let enable = on < total
+                change { settings.toolOrder.tools(in: group).forEach { settings.setEnabled($0, enable) } }
+            }
+            .buttonStyle(.pill)
+        }
+        .contentShape(Rectangle())
+        .draggable("group.\(group.rawValue)") {
+            Label(group.title, systemImage: group.symbol).modifier(DragChip())
+        }
+        .dropDestination(for: String.self) { items, _ in
+            guard case .group(let dropped)? = Self.payload(items), dropped != group else { return false }
+            change { settings.toolOrder.place(dropped, at: group) }
+            return true
+        } isTargeted: { track(.group(group), $0) }
+        .help("Drag the handle onto another group to swap places")
+    }
+
+    /// The switched-on tools, top to bottom, then the next column – as in the field.
+    @ViewBuilder private func columns(_ group: ToolGroup, _ tools: [DropTool]) -> some View {
+        if tools.isEmpty {
+            let targeted = target == .empty(group)
+            Text(targeted ? "Let go to switch it on" : "All off – drag tools here")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(targeted ? Theme.onSolid(Theme.accent) : Theme.textSecondary)
+                .frame(width: Self.tile.width * 2 + Self.gap, height: Self.tile.height)
+                .background {
+                    RoundedRectangle(cornerRadius: FieldLayout.radiusSmall, style: .continuous)
+                        .fill(targeted ? Theme.accentColor.opacity(0.85) : .clear)
+                    RoundedRectangle(cornerRadius: FieldLayout.radiusSmall, style: .continuous)
+                        .stroke(Theme.textSecondary.opacity(targeted ? 0 : 0.35), style: StrokeStyle(lineWidth: 1.5, dash: [4, 4]))
+                }
+                .contentShape(Rectangle())
+                .dropDestination(for: String.self) { items, _ in
+                    guard case .tool(let dropped)? = Self.payload(items), dropped.group == group else { return false }
+                    change { settings.setEnabled(dropped, true) }
+                    return true
+                } isTargeted: { track(.empty(group), $0) }
+        } else {
+            HStack(alignment: .top, spacing: Self.gap) {
+                ForEach(0..<((tools.count + Self.rows - 1) / Self.rows), id: \.self) { column in
+                    VStack(spacing: Self.gap) {
+                        ForEach(tools.dropFirst(column * Self.rows).prefix(Self.rows)) { tool in
+                            toolTile(tool)
                         }
                     }
                 }
@@ -722,26 +904,150 @@ private struct AdvancedGroupTile: View {
         }
     }
 
-    private func toolSwitch(_ tool: DropTool) -> some View {
-        HStack(alignment: .top, spacing: 10) {
+    /// Small field tile. A tool dropped on it takes its place.
+    private func toolTile(_ tool: DropTool) -> some View {
+        let highlighted = target == .tool(tool)
+        let accent = Theme.accent
+        let onBigTile = settings.fieldArrangement.all.contains { $0.tool == tool }
+        return VStack(spacing: 4) {
             Image(systemName: tool.symbol)
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: 15, weight: .medium))
+                .frame(height: 17)
+            Text(tool.label.uppercased())
+                .font(.system(size: 8.5, weight: .semibold))
+                .tracking(0.6)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .opacity(highlighted ? 1 : 0.7)
+        }
+        .padding(.horizontal, 4)
+        .foregroundStyle(highlighted ? Theme.onSolid(accent) : Theme.text)
+        .frame(width: Self.tile.width, height: Self.tile.height)
+        .background(
+            highlighted ? Color(nsColor: accent) : Theme.tile,
+            in: RoundedRectangle(cornerRadius: FieldLayout.radiusSmall, style: .continuous)
+        )
+        .opacity(onBigTile ? 0.45 : 1)
+        .scaleEffect(highlighted ? 1.04 : 1)
+        .animation(.spring(response: 0.2, dampingFraction: 0.7), value: highlighted)
+        .contentShape(Rectangle())
+        .draggable("tool.\(tool.rawValue)") { Label(tool.title, systemImage: tool.symbol).modifier(DragChip()) }
+        .dropDestination(for: String.self) { items, _ in
+            guard case .tool(let dropped)? = Self.payload(items), dropped.group == tool.group, dropped != tool else { return false }
+            change {
+                settings.setEnabled(dropped, true)
+                settings.toolOrder.place(dropped, at: tool)
+            }
+            return true
+        } isTargeted: { track(.tool(tool), $0) }
+        .overlay(alignment: .topTrailing) {
+            if hovered == tool, target == nil {
+                Button { change { settings.setEnabled(tool, false) } } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 7, weight: .bold))
+                        .foregroundStyle(Theme.textInverse)
+                        .frame(width: 14, height: 14)
+                        .background(Theme.text, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(4)
+                .help("Switch it off")
+                .transition(.opacity)
+            }
+        }
+        .onHover { inside in
+            withAnimation(.easeOut(duration: 0.12)) {
+                if inside { hovered = tool } else if hovered == tool { hovered = nil }
+            }
+        }
+        .help(onBigTile ? "\(tool.detail) Sits on a big tile, so it doesn't show up behind the › too." : tool.detail)
+    }
+
+    /// Switched-off tools: click one (or drag it onto the tiles) to switch it on, drop a
+    /// tile here to switch it off.
+    private func offShelf(_ group: ToolGroup, _ tools: [DropTool]) -> some View {
+        let targeted = target == .off(group)
+        return VStack(alignment: .leading, spacing: 4) {
+            Text("OFF")
+                .font(.system(size: 10, weight: .medium))
+                .tracking(1.1)
                 .foregroundStyle(Theme.textSecondary)
-                .frame(width: 18, height: 18)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(tool.title).font(.system(size: 13, weight: .medium))
-                Text(tool.detail)
+                .padding(.leading, 4)
+                .padding(.bottom, 2)
+            if tools.isEmpty {
+                Text(targeted ? "Let go to switch it off" : "Nothing – drag a tile here to switch it off")
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 4)
             }
-            Spacer(minLength: 8)
-            Toggle(tool.title, isOn: Binding(get: { settings.isEnabled(tool) }, set: { settings.setEnabled(tool, $0) }))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.mini)
+            ForEach(tools) { tool in
+                HStack(spacing: 7) {
+                    Image(systemName: tool.symbol)
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(width: 16)
+                    Text(tool.title).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                    Spacer(minLength: 4)
+                    Image(systemName: "plus.circle")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                .foregroundStyle(Theme.textSecondary)
+                .padding(.horizontal, 8)
+                .frame(height: 26)
+                .background(Theme.tile, in: RoundedRectangle(cornerRadius: Theme.radiusBlock - 2, style: .continuous))
+                .contentShape(Rectangle())
+                .onTapGesture { change { settings.setEnabled(tool, true) } }
+                .draggable("tool.\(tool.rawValue)") { Label(tool.title, systemImage: tool.symbol).modifier(DragChip()) }
+                .help("\(tool.detail) Click to switch it on.")
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(6)
+        .frame(maxWidth: .infinity, minHeight: Self.tile.height + 12, alignment: .topLeading)
+        .background {
+            RoundedRectangle(cornerRadius: Theme.radiusBlock + 2, style: .continuous)
+                .strokeBorder(targeted ? Theme.accentColor : Theme.textSecondary.opacity(0.25),
+                              style: StrokeStyle(lineWidth: targeted ? 2 : 1, dash: targeted ? [] : [4, 4]))
+        }
+        .contentShape(Rectangle())
+        .dropDestination(for: String.self) { items, _ in
+            guard case .tool(let dropped)? = Self.payload(items), dropped.group == group, settings.isEnabled(dropped) else { return false }
+            change { settings.setEnabled(dropped, false) }
+            return true
+        } isTargeted: { track(.off(group), $0) }
+    }
+
+    // MARK: Helpers
+
+    /// "tool.compressImage" or "group.image"; the prefix keeps these apart from the
+    /// layout editor's functions (Copy, Move and Terminal exist in both).
+    private static func payload(_ items: [String]) -> Target? {
+        guard let item = items.first else { return nil }
+        if item.hasPrefix("tool."), let tool = DropTool(rawValue: String(item.dropFirst(5))) { return .tool(tool) }
+        if item.hasPrefix("group."), let group = ToolGroup(rawValue: String(item.dropFirst(6))) { return .group(group) }
+        return nil
+    }
+
+    private func change(_ edit: () -> Void) {
+        hovered = nil
+        withAnimation(.snappy(duration: 0.28)) { edit() }
+        Haptics.tap()
+    }
+
+    private func track(_ zone: Target, _ inside: Bool) {
+        if inside { target = zone } else if target == zone { target = nil }
+    }
+}
+
+/// What hangs under the pointer while dragging in the editors.
+private struct DragChip: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .font(.system(size: 12, weight: .medium))
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .foregroundStyle(Theme.onSolid(Theme.accent))
+            .background(Theme.accentColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }
 

@@ -35,6 +35,33 @@ enum FieldKey: String, CaseIterable, Identifiable {
     }
 }
 
+/// Which reminders the notch lists (Settings → Notch). Overdue ones are always in.
+enum TodoScope: String, CaseIterable, Identifiable {
+    case today, week, all
+
+    var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .today: "Today"
+        case .week: "Next 7 days"
+        case .all: "All"
+        }
+    }
+
+    /// The tile's label in the notch.
+    var title: String { self == .all ? "To-dos" : label }
+
+    /// Everything due before this moment; nil = no limit, undated ones included.
+    func end(dayStart: Date) -> Date? {
+        switch self {
+        case .today: Calendar.current.date(byAdding: .day, value: 1, to: dayStart)
+        case .week: Calendar.current.date(byAdding: .day, value: 8, to: dayStart) // today + 7
+        case .all: nil
+        }
+    }
+}
+
 /// User settings, saved in UserDefaults on every change.
 @MainActor
 @Observable
@@ -49,10 +76,63 @@ final class Settings {
         "com.apple.Passwords",
     ]
 
+    /// The three apps that are switched off. Stored as the switched-off ones, so all start on.
+    var disabledApps: Set<String> {
+        didSet {
+            guard disabledApps != oldValue else { return }
+            defaults.set(disabledApps.sorted(), forKey: "disabledApps")
+            onAppsChange?()
+        }
+    }
+
+    @ObservationIgnored var onAppsChange: (() -> Void)?
+
+    func isOn(_ app: ToolIcon.Tool) -> Bool { !disabledApps.contains(app.rawValue) }
+
+    func setOn(_ app: ToolIcon.Tool, _ on: Bool) {
+        if on { disabledApps.remove(app.rawValue) } else { disabledApps.insert(app.rawValue) }
+    }
+
+    var todoScope: TodoScope {
+        didSet {
+            defaults.set(todoScope.rawValue, forKey: "todoScope")
+            onTodosChange?()
+        }
+    }
+
+    /// Reminder lists the notch shows (EventKit ids); empty = all, new ones included.
+    var pickedReminderLists: Set<String> {
+        didSet {
+            defaults.set(pickedReminderLists.sorted(), forKey: "pickedReminderLists")
+            onTodosChange?()
+        }
+    }
+
+    /// Today's reminders with a time sit in the agenda; on (default), they're in the to-do
+    /// tile as well.
+    var timedTodosInList: Bool {
+        didSet {
+            defaults.set(timedTodosInList, forKey: "timedTodosInList")
+            onTodosChange?()
+        }
+    }
+
+    @ObservationIgnored var onTodosChange: (() -> Void)?
+
     /// Nothing copied in these apps is recorded.
     var excludedClipboardApps: [String] {
         didSet { defaults.set(excludedClipboardApps, forKey: "excludedClipboardApps") }
     }
+
+    /// The clipboard history and the shelf are saved on disk and come back after a restart.
+    var keepClipboardHistory: Bool {
+        didSet {
+            defaults.set(keepClipboardHistory, forKey: "keepClipboardHistory")
+            onKeepClipboardHistoryChange?(keepClipboardHistory)
+        }
+    }
+
+    @ObservationIgnored var onKeepClipboardHistoryChange: ((Bool) -> Void)?
 
     /// The drop field never appears while one of these apps is frontmost.
     var excludedDragApps: [String] {
@@ -68,6 +148,11 @@ final class Settings {
     /// so tools added in an update start out on.
     var disabledTools: Set<String> {
         didSet { defaults.set(disabledTools.sorted(), forKey: "disabledTools") }
+    }
+
+    /// Order of the groups and tools behind the › (Settings → Drop field → Advanced).
+    var toolOrder: ToolOrder {
+        didSet { defaults.set(toolOrder.raw, forKey: "toolOrder") }
     }
 
     func isEnabled(_ tool: DropTool) -> Bool { !disabledTools.contains(tool.rawValue) }
@@ -130,11 +215,17 @@ final class Settings {
     @ObservationIgnored var onShortcutsChange: (() -> Void)?
 
     init() {
+        disabledApps = Set(defaults.stringArray(forKey: "disabledApps") ?? [])
+        todoScope = TodoScope(rawValue: defaults.string(forKey: "todoScope") ?? "") ?? .today
+        pickedReminderLists = Set(defaults.stringArray(forKey: "pickedReminderLists") ?? [])
+        timedTodosInList = defaults.object(forKey: "timedTodosInList") as? Bool ?? true
         excludedClipboardApps = defaults.stringArray(forKey: "excludedClipboardApps") ?? Self.defaultExcludedClipboardApps
         excludedDragApps = defaults.stringArray(forKey: "excludedDragApps") ?? []
+        keepClipboardHistory = defaults.object(forKey: "keepClipboardHistory") as? Bool ?? true
         // Old values ("option") fall back to the new default.
         fieldKey = FieldKey(rawValue: defaults.string(forKey: "ringModifier") ?? "") ?? .either
         disabledTools = Set(defaults.stringArray(forKey: "disabledTools") ?? [])
+        toolOrder = ToolOrder(stored: defaults.array(forKey: "toolOrder") as? [[String]])
         onboardingDone = defaults.bool(forKey: "onboardingDone")
         notchCloseDelay = defaults.object(forKey: "notchCloseDelay") as? Double ?? 0.5
         pomodoroFollowsTimebox = defaults.object(forKey: "pomodoroFollowsTimebox") as? Bool ?? true
