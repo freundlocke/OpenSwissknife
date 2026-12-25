@@ -6,6 +6,11 @@ enum NotchPage: Int, CaseIterable {
     case focus, overview
 }
 
+/// What the closed notch shows. A timebox goes before a Pomodoro (which runs along with it).
+enum NotchActivity {
+    case none, pomodoro, timebox
+}
+
 /// Sizes and springs of the notch, shared by the view and the controller (window size).
 enum NotchMetrics {
     /// Concave "ears" where the shape meets the top edge of the screen.
@@ -21,16 +26,25 @@ enum NotchMetrics {
     /// The window reaches a little above the screen, so the pointer pressed against the
     /// top edge is still inside it (hover, click and swipe work right at the edge).
     static let overhang: CGFloat = 2
-    /// Width of each "wing" beside the hardware notch while a timebox or Pomodoro runs.
+    /// Width of each "wing" beside the hardware notch while a Pomodoro runs.
     static let wing: CGFloat = 46
+    /// A timebox gets more: room for its name and the time, but not for half the menu bar.
+    static let timeboxWing: CGFloat = 78
+    /// …and a strip below the camera for the progress bar.
+    static let timeboxBar: CGFloat = 7
     /// Room around the open notch for its shadow.
     static let shadowSide: CGFloat = 34
     static let shadowBottom: CGFloat = 44
+    /// Today tile in the overview; pulled out it takes room from the agenda (which then
+    /// drops the durations) and shows two columns.
+    static let todayWidth: CGFloat = 180
+    static let todayExpandedWidth: CGFloat = 320
+    static let expandAnimation = Animation.spring(response: 0.42, dampingFraction: 0.84)
 
     static func bodySize(_ page: NotchPage) -> CGSize {
         switch page {
         case .overview: CGSize(width: 690, height: 222)
-        case .focus: CGSize(width: 520, height: 132)
+        case .focus: CGSize(width: 690, height: 222)
         }
     }
 
@@ -40,21 +54,26 @@ enum NotchMetrics {
         max(notch.height, 32)
     }
 
-    /// `activity`: a timebox or Pomodoro runs, so the closed notch grows wings for it.
-    static func shapeSize(_ state: NotchState, page: NotchPage, notch: CGSize, activity: Bool = false) -> CGSize {
-        let wings = activity ? 2 * wing : 0
+    /// `activity`: a timebox or Pomodoro runs, so the closed notch grows for it.
+    static func shapeSize(_ state: NotchState, page: NotchPage, notch: CGSize, activity: NotchActivity = .none) -> CGSize {
+        let wings: CGFloat = switch activity {
+        case .none: 0
+        case .pomodoro: 2 * wing
+        case .timebox: 2 * timeboxWing
+        }
+        let height = notch.height + (activity == .timebox ? timeboxBar : 0)
         return switch state {
         case .closed:
-            CGSize(width: notch.width + 2 * closedEar + wings, height: notch.height)
+            CGSize(width: notch.width + 2 * closedEar + wings, height: height)
         case .hovered:
-            CGSize(width: notch.width + 2 * closedEar + wings + hoverGrow.width, height: notch.height + hoverGrow.height)
+            CGSize(width: notch.width + 2 * closedEar + wings + hoverGrow.width, height: height + hoverGrow.height)
         case .open:
             CGSize(width: bodySize(page).width + 2 * openEar, height: stripHeight(notch) + bodySize(page).height)
         }
     }
 
     /// Window size: only as big as the state needs, so it never blocks clicks below it.
-    static func panelSize(_ state: NotchState, page: NotchPage, notch: CGSize, activity: Bool = false) -> CGSize {
+    static func panelSize(_ state: NotchState, page: NotchPage, notch: CGSize, activity: NotchActivity = .none) -> CGSize {
         let shape = shapeSize(state, page: page, notch: notch, activity: activity)
         return state == .open
             ? CGSize(width: shape.width + 2 * shadowSide, height: shape.height + shadowBottom + overhang)
@@ -126,6 +145,9 @@ struct NotchView: View {
     let model: NotchModel
     let calendar: CalendarService
     let pomodoro: PomodoroTimer
+    let settings: Settings
+    /// Switches the page while the notch is open.
+    let show: (NotchPage) -> Void
     /// Closes the notch, e.g. after a tile opened Calendar.
     let dismiss: () -> Void
 
@@ -155,14 +177,21 @@ struct NotchView: View {
                 .fill(.black)
                 .opacity(open ? 0 : 1)
 
-            if !open, model.activity {
-                ClosedActivity(calendar: calendar, pomodoro: pomodoro)
-                    .frame(width: shape.width, height: notch.height)
-                    .transition(.opacity.animation(.easeOut(duration: 0.2).delay(0.08)))
+            if !open, model.activity != .none {
+                Group {
+                    if let timebox = calendar.timebox {
+                        ClosedTimebox(state: timebox, notch: notch, hasCamera: model.hasCamera)
+                            .frame(width: shape.width, height: notch.height + NotchMetrics.timeboxBar)
+                    } else {
+                        ClosedPomodoro(pomodoro: pomodoro)
+                            .frame(width: shape.width, height: notch.height)
+                    }
+                }
+                .transition(.opacity.animation(.easeOut(duration: 0.2).delay(0.08)))
             }
 
             if open {
-                ExpandedNotch(page: model.page, notch: notch, calendar: calendar, pomodoro: pomodoro, dismiss: dismiss)
+                ExpandedNotch(model: model, page: model.page, notch: notch, calendar: calendar, pomodoro: pomodoro, settings: settings, show: show, dismiss: dismiss)
                     .frame(width: NotchMetrics.bodySize(model.page).width, height: shape.height)
                     // While a page switch resizes the shape, nothing sticks out of it.
                     .frame(width: shape.width, height: shape.height)
@@ -210,10 +239,13 @@ private struct NotchGlass: View {
 }
 
 private struct ExpandedNotch: View {
+    let model: NotchModel
     let page: NotchPage
     let notch: CGSize
     let calendar: CalendarService
     let pomodoro: PomodoroTimer
+    let settings: Settings
+    let show: (NotchPage) -> Void
     let dismiss: () -> Void
 
     var body: some View {
@@ -251,7 +283,7 @@ private struct ExpandedNotch: View {
                 Text(pomodoro.phase.rawValue)
             }
             if calendar.timebox != nil {
-                // Two pages: swipe sideways with two fingers.
+                // Two pages: swipe sideways with two fingers, or click.
                 HStack(spacing: 4) {
                     ForEach(NotchPage.allCases, id: \.self) { p in
                         Capsule()
@@ -259,6 +291,10 @@ private struct ExpandedNotch: View {
                             .frame(width: p == page ? 12 : 5, height: 5)
                     }
                 }
+                .padding(6)
+                .contentShape(Rectangle())
+                .onTapGesture { show(page == .focus ? .overview : .focus) }
+                .padding(-6)
                 .animation(.snappy(duration: 0.2), value: page)
             }
         }
@@ -272,8 +308,13 @@ private struct ExpandedNotch: View {
         if let timebox = calendar.timebox {
             HStack(spacing: Theme.gap) {
                 TimeboxTile(state: timebox, calendar: calendar)
-                PomodoroTile(pomodoro: pomodoro, color: timebox.item.color)
-                    .frame(width: 150)
+                // Everything else steps back into a narrow column.
+                VStack(spacing: Theme.gap) {
+                    PomodoroTile(pomodoro: pomodoro, color: timebox.item.color)
+                    UpNextTile(calendar: calendar) { show(.overview) }
+                        .frame(height: 84)
+                }
+                .frame(width: 160)
             }
         } else {
             overviewPage
@@ -281,12 +322,19 @@ private struct ExpandedNotch: View {
     }
 
     private var overviewPage: some View {
-        HStack(alignment: .top, spacing: Theme.gap) {
-            TodayTile(calendar: calendar, focusMinutes: pomodoro.focusMinutes, dismiss: dismiss)
-                .frame(width: 180)
-            AgendaTile(calendar: calendar, dismiss: dismiss)
+        let expanded = model.remindersExpanded || model.pickingLists
+        return HStack(alignment: .top, spacing: Theme.gap) {
+            TodayTile(calendar: calendar, settings: settings, focusMinutes: pomodoro.focusMinutes, expanded: expanded, picking: model.pickingLists, pick: {
+                withAnimation(NotchMetrics.expandAnimation) { model.pickingLists.toggle() }
+                Haptics.tap()
+            }, toggle: {
+                withAnimation(NotchMetrics.expandAnimation) { model.remindersExpanded.toggle() }
+                Haptics.tap()
+            }, dismiss: dismiss)
+            .frame(width: expanded ? NotchMetrics.todayExpandedWidth : NotchMetrics.todayWidth)
+            AgendaTile(calendar: calendar, compact: expanded, dismiss: dismiss)
             VStack(spacing: Theme.gap) {
-                NowTile(calendar: calendar, dismiss: dismiss)
+                NowTile(calendar: calendar, showTimebox: { show(.focus) }, dismiss: dismiss)
                 PomodoroTile(pomodoro: pomodoro, color: timeboxColor)
             }
             .frame(width: 160)
@@ -298,67 +346,126 @@ private struct ExpandedNotch: View {
     }
 }
 
-/// Closed notch while a timebox or Pomodoro runs: a colour tile with the phase on the left
-/// wing, a progress ring and the minutes left on the right one. Redraws once a minute.
-private struct ClosedActivity: View {
-    let calendar: CalendarService
+/// Closed notch while a timebox runs: its name and the time left on solid colour, left and
+/// right of the camera, with the progress running along below. Turns red for the last
+/// stretch and stays red until you answer. Redraws once a minute.
+private struct ClosedTimebox: View {
+    let state: TimeboxState
+    let notch: CGSize
+    let hasCamera: Bool
+
+    var body: some View {
+        // Minutes counted from the block's end, so number and colour change on time.
+        TimelineView(.periodic(from: state.item.end.addingTimeInterval(-24 * 3600), by: 60)) { context in
+            let color = state.color(at: context.date)
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    block(state.item.title, color: color)
+                        .frame(width: NotchMetrics.timeboxWing + (hasCamera ? 0 : notch.width))
+                    Spacer(minLength: 0)
+                    block(state.timeLabel(at: context.date), color: color, bold: true)
+                        .frame(width: NotchMetrics.timeboxWing)
+                }
+                .frame(height: notch.height)
+                ProgressBar(progress: state.progress(at: context.date), track: .white.opacity(0.24), fill: Color(nsColor: color))
+                    .frame(height: 3)
+                    .padding(.horizontal, NotchMetrics.closedBottomRadius)
+                    .padding(.bottom, NotchMetrics.timeboxBar - 3)
+            }
+            .animation(.easeOut(duration: 0.4), value: state.isDue(at: context.date))
+        }
+        .padding(.horizontal, NotchMetrics.closedEar)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func block(_ text: String, color: NSColor, bold: Bool = false) -> some View {
+        Text(text)
+            .font(.system(size: bold ? 13 : 12, weight: bold ? .bold : .semibold).monospacedDigit())
+            .lineLimit(1)
+            .minimumScaleFactor(bold ? 0.8 : 1)
+            .padding(.horizontal, 7)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: bold ? .center : .leading)
+            .foregroundStyle(Theme.onSolid(color))
+            .background(Color(nsColor: color), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .padding(.horizontal, 4)
+            .padding(.top, 4)
+            .padding(.bottom, 3)
+    }
+}
+
+/// How a timebox looks at a given moment, shared by the closed and the open notch.
+private extension TimeboxState {
+    func color(at date: Date) -> NSColor { isDue(at: date) ? Theme.alertNS : item.color }
+
+    func progress(at date: Date) -> Double {
+        let total = max(item.end.timeIntervalSince(item.start), 60)
+        return min(max(date.timeIntervalSince(item.start) / total, 0), 1)
+    }
+
+    /// "24 min", "1:20 h", and "Done?" once it's over.
+    func timeLabel(at date: Date) -> String {
+        if case .ended = self { return "Done?" }
+        // A redraw lands a hair beside the full minute.
+        let minutes = max(0, Int(ceil(item.end.timeIntervalSince(date) / 60 - 0.02)))
+        return minutes < 60 ? "\(minutes) min" : String(format: "%d:%02d h", minutes / 60, minutes % 60)
+    }
+}
+
+private struct ProgressBar: View {
+    let progress: Double
+    let track: Color
+    let fill: Color
+
+    var body: some View {
+        GeometryReader { space in
+            ZStack(alignment: .leading) {
+                Capsule().fill(track)
+                Capsule().fill(fill).frame(width: max(space.size.height, space.size.width * progress))
+            }
+        }
+    }
+}
+
+/// Closed notch while only a Pomodoro runs: a colour tile with the phase on the left wing, a
+/// progress ring and the minutes left on the right one. Redraws once a minute.
+private struct ClosedPomodoro: View {
     let pomodoro: PomodoroTimer
 
     var body: some View {
-        let timebox = calendar.timebox
-        let ended = if case .ended = timebox { true } else { false }
-        let color = timebox?.item.color ?? Theme.accent
-        let symbol = ended ? "flag.checkered" : (pomodoro.isRunning ? pomodoro.symbol : "timer")
+        let color = Theme.accent
         HStack(spacing: 0) {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(Color(nsColor: color))
                 .frame(width: 20, height: 20)
                 .overlay {
-                    Image(systemName: symbol)
+                    Image(systemName: pomodoro.symbol)
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(Theme.onSolid(color))
                 }
                 .frame(width: NotchMetrics.wing)
             Spacer(minLength: 0)
-            Group {
-                if ended {
-                    Text("Done?").font(.system(size: 12, weight: .medium))
-                } else {
-                    TimelineView(.everyMinute) { context in
-                        let (progress, minutes) = status(at: context.date)
-                        HStack(spacing: 4) {
-                            ZStack {
-                                Circle().stroke(.white.opacity(0.22), lineWidth: 2.5)
-                                Circle()
-                                    .trim(from: 0, to: progress)
-                                    .stroke(Color(nsColor: color), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-                                    .rotationEffect(.degrees(-90))
-                            }
-                            .frame(width: 12, height: 12)
-                            Text("\(minutes)'")
-                                .font(.system(size: 12, weight: .medium).monospacedDigit())
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
+            TimelineView(.everyMinute) { context in
+                let remaining = pomodoro.remaining(at: context.date)
+                let progress = min(max(1 - remaining / max(pomodoro.phaseDuration, 1), 0), 1)
+                HStack(spacing: 4) {
+                    ZStack {
+                        Circle().stroke(.white.opacity(0.22), lineWidth: 2.5)
+                        Circle()
+                            .trim(from: 0, to: progress)
+                            .stroke(Color(nsColor: color), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
                     }
+                    .frame(width: 12, height: 12)
+                    Text("\(max(0, Int(ceil(remaining / 60))))'")
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .lineLimit(1)
+                        .fixedSize()
                 }
             }
             .foregroundStyle(.white)
             .frame(width: NotchMetrics.wing)
         }
         .padding(.horizontal, NotchMetrics.closedEar)
-    }
-
-    /// Progress and minutes left: of the timebox if one runs, else of the Pomodoro phase.
-    private func status(at date: Date) -> (Double, Int) {
-        if let item = calendar.timebox?.item {
-            let total = max(item.end.timeIntervalSince(item.start), 60)
-            let progress = min(max(date.timeIntervalSince(item.start) / total, 0), 1)
-            return (progress, max(0, Int(ceil(item.end.timeIntervalSince(date) / 60))))
-        }
-        let remaining = pomodoro.remaining(at: date)
-        let progress = 1 - remaining / max(pomodoro.phaseDuration, 1)
-        return (min(max(progress, 0), 1), max(0, Int(ceil(remaining / 60))))
     }
 }
 
@@ -392,53 +499,216 @@ private struct NotchTile<Content: View>: View {
     }
 }
 
-/// Reminders due today (or overdue) without a time. Tick the circle to complete one;
-/// the timer button (on hover) blocks time for it right now.
+/// The to-dos in the picked range and lists (default: due today or overdue, all lists). The
+/// header names both and opens the choice right in the tile.
+/// Tick the circle to complete one; the timer button (on hover) blocks time for it right
+/// now. › (on hover) or "+N more" pulls the tile out sideways: wider rows, a second column
+/// once one isn't enough, and it scrolls, so every to-do is within reach.
 private struct TodayTile: View {
     let calendar: CalendarService
+    @Bindable var settings: Settings
     let focusMinutes: Int
+    let expanded: Bool
+    /// Shows the range and the lists to pick from instead of the to-dos.
+    let picking: Bool
+    let pick: () -> Void
+    let toggle: () -> Void
     let dismiss: () -> Void
+    @State private var hovering = false
+    /// Index of the to-do under the pointer (see `PointerTracker`).
+    @State private var hovered: Int?
+
+    /// Rows that fit below the header in one column.
+    private static let rows = 5
+    private static let rowHeight: CGFloat = 18
+    private static let rowGap: CGFloat = 7
 
     var body: some View {
+        let todos = calendar.todos
+        let columns = expanded && todos.count > Self.rows ? 2 : 1
+        // Pulled out, the columns share all to-dos and scroll; else the last slot says how
+        // many more there are.
+        let rows = expanded ? max(Self.rows, (todos.count + 1) / 2) : Self.rows
+        let hidden = !expanded && todos.count > Self.rows ? todos.count - (Self.rows - 1) : 0
+        let shown = Array(todos.prefix(todos.count - hidden))
+        let scrolls = rows > Self.rows
+
         NotchTile(action: {
+            if picking { return pick() } // a click beside the lists: done
             CalendarService.openApp("com.apple.reminders")
             dismiss()
         }) {
             VStack(alignment: .leading, spacing: 8) {
                 // Label top left like on every tile, the count up in the top right corner.
                 HStack(alignment: .top) {
-                    Text("Today").font(NotchType.label)
-                    Spacer()
-                    Text("\(calendar.todos.count)")
-                        .font(NotchType.big)
-                        .tracking(-1)
-                        .contentTransition(.numericText())
-                        .alignmentGuide(.top) { $0[.top] + NotchType.bigCapOffset }
+                    scopeButton
+                    if !picking, expanded || (hovering && !todos.isEmpty) {
+                        expandButton
+                    }
+                    Spacer(minLength: 0)
+                    if picking {
+                        PillPicker(selection: $settings.todoScope, options: TodoScope.allCases, label: \.label)
+                    } else {
+                        Text("\(todos.count)")
+                            .font(NotchType.big)
+                            .tracking(-1)
+                            .contentTransition(.numericText())
+                            .alignmentGuide(.top) { $0[.top] + NotchType.bigCapOffset }
+                    }
                 }
-                VStack(alignment: .leading, spacing: 7) {
-                    ForEach(calendar.todos.prefix(5)) { todo in
-                        TodoRow(todo: todo) {
-                            calendar.complete(reminderID: todo.id)
-                        } timebox: {
-                            calendar.startTimebox(title: todo.title, minutes: focusMinutes, reminderID: todo.id)
+                if picking {
+                    choice
+                } else {
+                    ScrollView(.vertical, showsIndicators: scrolls) {
+                        HStack(alignment: .top, spacing: 14) {
+                            ForEach(0..<columns, id: \.self) { column in
+                                let first = column * rows
+                                VStack(alignment: .leading, spacing: Self.rowGap) {
+                                    ForEach(Array(shown.enumerated().dropFirst(first).prefix(rows)), id: \.element.id) { index, todo in
+                                        TodoRow(todo: todo, hovering: hovered == index) {
+                                            calendar.complete(reminderID: todo.id)
+                                        } timebox: {
+                                            calendar.startTimebox(title: todo.title, minutes: focusMinutes, reminderID: todo.id)
+                                        }
+                                    }
+                                    if hidden > 0 { moreRow(hidden) }
+                                    if column == 0, todos.count < Self.rows, calendar.todosOutOfRange > 0 { outOfRangeRow }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .topLeading)
+                                // The second column comes in once the tile has nearly grown, and
+                                // goes at once when it shrinks.
+                                .transition(.asymmetric(
+                                    insertion: .opacity.animation(.easeOut(duration: 0.2).delay(column == 0 ? 0 : 0.16)),
+                                    removal: .opacity.animation(.easeOut(duration: 0.1))
+                                ))
+                            }
                         }
+                        // Half a gap above and below belongs to each row, so there's no dead strip.
+                        .background {
+                            GeometryReader { geometry in
+                                PointerTracker { point in
+                                    let index = point.map { point in
+                                        let column = columns == 2 && point.x > geometry.size.width / 2 ? 1 : 0
+                                        return column * rows + Int(point.y / (Self.rowHeight + Self.rowGap))
+                                    }
+                                    guard index != hovered else { return }
+                                    Log.notch.debug("to-do under the pointer: \(index.map { $0 + 1 } ?? 0)")
+                                    withAnimation(.snappy(duration: 0.15)) { hovered = index }
+                                }
+                            }
+                            .padding(.vertical, -Self.rowGap / 2)
+                        }
+                        .padding(.bottom, scrolls ? Theme.tilePadding : 0)
                     }
-                    if !calendar.hasReminderAccess {
-                        Text("Reminders not connected").font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
-                    }
+                    .scrollDisabled(!scrolls)
+                    // Down to the tile's edge, so the next row peeks in and shows there's more.
+                    .padding(.bottom, scrolls ? -Theme.tilePadding : 0)
                 }
-                .animation(.snappy(duration: 0.25), value: calendar.todos.map(\.id))
+                if !calendar.hasReminderAccess {
+                    Text("Reminders not connected").font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                }
             }
+            .animation(.snappy(duration: 0.25), value: todos.map(\.id))
             .foregroundStyle(Theme.text)
         }
+        .background(HoverTracker { inside in withAnimation(.snappy(duration: 0.15)) { hovering = inside } })
+    }
+
+    /// The range, below it the picked lists. A click opens the choice, another one closes it.
+    private var scopeButton: some View {
+        Button(action: pick) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(settings.todoScope.title).font(NotchType.label)
+                HStack(spacing: 3) {
+                    Text(listsTitle).font(.system(size: 11))
+                    Image(systemName: picking ? "chevron.up" : "chevron.down").font(.system(size: 8, weight: .bold))
+                }
+                .foregroundStyle(Theme.textSecondary)
+            }
+            .lineLimit(1)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(picking ? "Done" : "Pick your lists and how far to look ahead")
+    }
+
+    private var listsTitle: String {
+        let picked = calendar.pickedLists
+        guard let id = picked.first else { return "All lists" }
+        return picked.count > 1 ? "\(picked.count) lists" : calendar.reminderLists.first { $0.id == id }?.title ?? ""
+    }
+
+    /// The lists (the range sits in the header); stays open, so several can be picked in a row.
+    private var choice: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical) {
+                ReminderListPicker(calendar: calendar).padding(.bottom, Theme.tilePadding)
+            }
+            // With many lists the picked one can sit further down.
+            .onAppear {
+                if let first = calendar.reminderLists.first(where: { calendar.pickedLists.contains($0.id) }) {
+                    proxy.scrollTo(first.id, anchor: .center)
+                }
+            }
+        }
+        // Down to the tile's edge, like the to-dos.
+        .padding(.bottom, -Theme.tilePadding)
+        .transition(.opacity)
+    }
+
+    /// Open to-dos the range leaves out; a click widens it to all of them.
+    private var outOfRangeRow: some View {
+        Button {
+            settings.todoScope = .all
+            Haptics.tap()
+        } label: {
+            HStack(spacing: 4) {
+                Text("+\(calendar.todosOutOfRange) later or undated").font(.system(size: 12, weight: .medium))
+                Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
+            }
+            .foregroundStyle(Theme.textSecondary)
+            .frame(height: Self.rowHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Show all of them, whenever they're due")
+    }
+
+    /// › pulls the tile out, ‹ pushes it back.
+    private var expandButton: some View {
+        Button(action: toggle) {
+            Image(systemName: expanded ? "chevron.left" : "chevron.right")
+                .font(.system(size: 10, weight: .bold))
+                .frame(width: 20, height: 18)
+                .background(Theme.tile, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(expanded ? "Show less" : "Show more – side by side")
+        .transition(.opacity.combined(with: .scale(scale: 0.8)))
+    }
+
+    /// "+N more" pulls the tile out, where all of them are.
+    private func moreRow(_ count: Int) -> some View {
+        Button(action: toggle) {
+            HStack(spacing: 4) {
+                Text("+\(count) more").font(.system(size: 12, weight: .medium))
+                Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
+            }
+            .foregroundStyle(Theme.textSecondary)
+            .frame(height: Self.rowHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Show them all – side by side")
     }
 }
 
 private struct TodoRow: View {
     let todo: TodoItem
+    let hovering: Bool
     let complete: () -> Void
     let timebox: () -> Void
-    @State private var hovering = false
 
     var body: some View {
         HStack(spacing: 7) {
@@ -459,11 +729,12 @@ private struct TodoRow: View {
                 .transition(.opacity.combined(with: .scale(scale: 0.8)))
             } else if todo.overdue {
                 Circle().fill(Theme.alert).frame(width: 5, height: 5)
+            } else if let when = todo.when {
+                Text(when).font(.system(size: 11)).foregroundStyle(Theme.textSecondary).fixedSize()
             }
         }
         .frame(height: 18)
         .contentShape(Rectangle())
-        .background(HoverTracker { inside in withAnimation(.snappy(duration: 0.15)) { hovering = inside } })
     }
 }
 
@@ -501,6 +772,8 @@ private struct CheckCircle: View {
 
 private struct AgendaTile: View {
     let calendar: CalendarService
+    /// Narrow while the Today tile is pulled out: fewer all-day chips, no durations.
+    var compact = false
     let dismiss: () -> Void
 
     var body: some View {
@@ -508,7 +781,7 @@ private struct AgendaTile: View {
         NotchTile(padding: EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 6), action: openCalendar) {
             VStack(alignment: .leading, spacing: Theme.gap) {
                 if !calendar.allDay.isEmpty {
-                    AllDayRow(items: calendar.allDay) { show($0) }
+                    AllDayRow(items: calendar.allDay, limit: compact ? 1 : 3) { show($0) }
                 }
                 if calendar.agenda.isEmpty {
                     Text(calendar.hasEventAccess ? "Nothing on the calendar today. Enjoy." : "Calendar not connected – hop into Settings")
@@ -520,7 +793,7 @@ private struct AgendaTile: View {
                         ScrollView(.vertical, showsIndicators: false) {
                             VStack(spacing: Theme.gap) {
                                 ForEach(calendar.agenda) { item in
-                                    AgendaRow(item: item, calendar: calendar) { show(item) }
+                                    AgendaRow(item: item, calendar: calendar, compact: compact) { show(item) }
                                         .id(item.id)
                                 }
                             }
@@ -551,11 +824,12 @@ private struct AgendaTile: View {
 /// All-day events as slim chips above the timeline.
 private struct AllDayRow: View {
     let items: [AgendaItem]
+    var limit = 3
     let show: (AgendaItem) -> Void
 
     var body: some View {
         HStack(spacing: Theme.gap) {
-            ForEach(items.prefix(3)) { item in
+            ForEach(items.prefix(limit)) { item in
                 Text(item.title)
                     .font(.system(size: 12))
                     .lineLimit(1)
@@ -565,8 +839,8 @@ private struct AllDayRow: View {
                     .background(Theme.calendarFill(item.color), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     .onTapGesture { show(item) }
             }
-            if items.count > 3 {
-                Text("+\(items.count - 3)").font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+            if items.count > limit {
+                Text("+\(items.count - limit)").font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
             }
         }
         .padding(.top, 4)
@@ -576,6 +850,7 @@ private struct AllDayRow: View {
 private struct AgendaRow: View {
     let item: AgendaItem
     let calendar: CalendarService
+    var compact = false
     let show: () -> Void
 
     var body: some View {
@@ -589,7 +864,7 @@ private struct AgendaRow: View {
             if item.kind == .reminder {
                 ReminderRow(item: item, open: show) { calendar.complete(reminderID: item.id) }
             } else {
-                EventBlock(item: item, isNow: now)
+                EventBlock(item: item, isNow: now, compact: compact)
                     .contentShape(Rectangle())
                     .onTapGesture(perform: show)
             }
@@ -633,6 +908,8 @@ enum Length {
 private struct EventBlock: View {
     let item: AgendaItem
     let isNow: Bool
+    /// Narrow agenda: the title gets the room, the duration goes ("now" stays).
+    var compact = false
 
     var body: some View {
         let length = Length(minutes: item.minutes)
@@ -648,8 +925,10 @@ private struct EventBlock: View {
                         .opacity(0.7)
                 }
             }
-            Spacer(minLength: 8)
-            Text(isNow ? "now" : "\(item.minutes)'").font(.system(size: 13))
+            Spacer(minLength: compact ? 4 : 8)
+            if isNow || !compact {
+                Text(isNow ? "now" : "\(item.minutes)'").font(.system(size: 13))
+            }
         }
         .foregroundStyle(foreground)
         .padding(.horizontal, 10)
@@ -680,6 +959,7 @@ private struct ReminderRow: View {
 
 private struct NowTile: View {
     let calendar: CalendarService
+    let showTimebox: () -> Void
     let dismiss: () -> Void
 
     var body: some View {
@@ -688,6 +968,7 @@ private struct NowTile: View {
             let current = calendar.agenda.first { $0.isNow(context.date) }
             let color = current?.color ?? Theme.accent
             NotchTile(fill: current == nil ? Theme.tile : Color(nsColor: color), action: {
+                if current?.isTimebox == true, calendar.timebox != nil { return showTimebox() }
                 if let current { calendar.show(current) } else { CalendarService.openApp("com.apple.iCal") }
                 dismiss()
             }) {
@@ -714,8 +995,36 @@ private struct NowTile: View {
     }
 }
 
-/// Focus page: the running timebox, big. ✓ ends it, +15 extends it, → moves it to a
-/// free gap later today or tomorrow. When it's over the same three wait for you.
+/// Focus page, beside the timebox: what's next and how many to-dos wait. A click shows it all.
+private struct UpNextTile: View {
+    let calendar: CalendarService
+    let showAll: () -> Void
+
+    var body: some View {
+        NotchTile(action: showAll) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Up next").font(NotchType.label)
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .bold)).foregroundStyle(Theme.textSecondary)
+                }
+                Text(next).font(.system(size: 13))
+                Text("\(calendar.todos.count) to-dos").font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+            }
+            .lineLimit(1)
+        }
+        .help("Agenda and to-dos (or swipe sideways)")
+    }
+
+    private var next: String {
+        guard let next = calendar.agenda.first(where: { $0.kind == .event && $0.start > Date() }) else { return "Nothing else today" }
+        return "\(Format.time.string(from: next.start)) \(next.title)"
+    }
+}
+
+/// Focus page: the running timebox takes the stage, with the time left as the biggest thing
+/// in the notch. ✓ ends it, +15 extends it, → moves it to a free gap later today or tomorrow.
+/// Red for the last stretch and once it's over, when the same three wait for you.
 private struct TimeboxTile: View {
     let state: TimeboxState
     let calendar: CalendarService
@@ -723,57 +1032,52 @@ private struct TimeboxTile: View {
 
     var body: some View {
         let item = state.item
-        let foreground = Theme.onSolid(item.color)
-        TimelineView(.everyMinute) { context in
+        // Seconds, but only while the notch is open.
+        TimelineView(.periodic(from: item.start, by: 1)) { context in
             let now = context.date
-            let total = max(item.end.timeIntervalSince(item.start), 60)
-            let progress = min(max(now.timeIntervalSince(item.start) / total, 0), 1)
-            let left = max(0, Int(ceil(item.end.timeIntervalSince(now) / 60)))
-            NotchTile(fill: Color(nsColor: item.color)) {
+            let color = state.color(at: now)
+            let foreground = Theme.onSolid(color)
+            NotchTile(fill: Color(nsColor: color), padding: EdgeInsets(top: 16, leading: 18, bottom: 16, trailing: 18)) {
                 VStack(alignment: .leading, spacing: 0) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(item.title)
-                            .font(.system(size: 18, weight: .medium))
-                            .lineLimit(1)
-                        Spacer(minLength: 8)
-                        if case .running = state {
-                            Text("\(left)'")
-                                .font(.system(size: 26, weight: .medium))
-                                .tracking(-1)
-                                .contentTransition(.numericText())
-                        }
-                    }
-                    Text(subtitle(left: left))
-                        .font(.system(size: 12))
-                        .opacity(0.75)
-                    Spacer(minLength: 6)
+                    Text(item.title)
+                        .font(.system(size: 20, weight: .semibold))
+                        .lineLimit(1)
+                    Text(subtitle(at: now))
+                        .font(.system(size: 12, weight: .medium))
+                        .opacity(0.8)
+                        .padding(.top, 2)
+                    Spacer(minLength: 0)
+                    Text(isEnded ? "Time's up!" : clock(item.end.timeIntervalSince(now)))
+                        .font(.system(size: 54, weight: .semibold).monospacedDigit())
+                        .tracking(isEnded ? -1 : -2)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    Spacer(minLength: 0)
+                    ProgressBar(progress: state.progress(at: now), track: foreground.opacity(0.24), fill: foreground)
+                        .frame(height: 8)
                     HStack(spacing: Theme.gap) {
                         if moving {
-                            Spacer(minLength: 0)
-                            action("Later today", symbol: "clock.arrow.circlepath") { move(.laterToday) }
-                            action("Tomorrow", symbol: "sunrise") { move(.tomorrow) }
-                            action(nil, symbol: "xmark") { withAnimation(.snappy(duration: 0.2)) { moving = false } }
+                            action("Later today", symbol: "clock.arrow.circlepath", ink: foreground) { move(.laterToday) }
+                            action("Tomorrow", symbol: "sunrise", ink: foreground) { move(.tomorrow) }
+                            action(nil, symbol: "xmark", ink: foreground) { withAnimation(.snappy(duration: 0.2)) { moving = false } }
                         } else {
-                            if case .running = state {
-                                ZStack(alignment: .leading) {
-                                    Capsule().fill(foreground.opacity(0.22))
-                                    Capsule().fill(foreground).frame(maxWidth: .infinity).scaleEffect(x: progress, anchor: .leading)
-                                }
-                                .frame(height: 6)
-                                .padding(.trailing, 4)
-                            } else {
-                                Spacer(minLength: 0)
-                            }
-                            action(isEnded ? "Done" : nil, symbol: "checkmark") { calendar.finishTimebox(item) }
-                            action(isEnded ? "+15 min" : nil, symbol: "goforward.15") { calendar.extendTimebox(item) }
-                            action(isEnded ? "Move" : nil, symbol: "arrow.right") { withAnimation(.snappy(duration: 0.2)) { moving = true } }
+                            action("Done", symbol: "checkmark", ink: foreground) { calendar.finishTimebox(item) }
+                            action("+15 min", symbol: "goforward.15", ink: foreground) { calendar.extendTimebox(item) }
+                            action("Move", symbol: "arrow.right", ink: foreground) { withAnimation(.snappy(duration: 0.2)) { moving = true } }
                         }
                     }
+                    .padding(.top, 12)
                     .transition(.opacity)
                 }
                 .foregroundStyle(foreground)
             }
+            .animation(.easeOut(duration: 0.4), value: state.isDue(at: now))
         }
+    }
+
+    private func clock(_ seconds: TimeInterval) -> String {
+        let s = max(0, Int(seconds.rounded(.up)))
+        return s < 3600 ? String(format: "%d:%02d", s / 60, s % 60) : String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
     }
 
     private var isEnded: Bool {
@@ -792,12 +1096,11 @@ private struct TimeboxTile: View {
         moving = false
     }
 
-    private func subtitle(left: Int) -> String {
+    private func subtitle(at date: Date) -> String {
         let item = state.item
-        switch state {
-        case .running: return "Timebox · \(Format.time.string(from: item.start))–\(Format.time.string(from: item.end))"
-        case .ended: return "Time's up! Nice one – done, or 15 more?"
-        }
+        let times = "\(Format.time.string(from: item.start))–\(Format.time.string(from: item.end))"
+        if isEnded { return "Nice one – done, or 15 more?" }
+        return state.isDue(at: date) ? "Almost there · \(times)" : "Timebox · \(times)"
     }
 
     private func help(for symbol: String) -> String {
@@ -809,16 +1112,16 @@ private struct TimeboxTile: View {
         }
     }
 
-    private func action(_ title: String?, symbol: String, perform: @escaping () -> Void) -> some View {
-        let foreground = Theme.onSolid(state.item.color)
-        return Button(action: perform) {
+    private func action(_ title: String?, symbol: String, ink: Color, perform: @escaping () -> Void) -> some View {
+        Button(action: perform) {
             HStack(spacing: 5) {
                 Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
                 if let title { Text(title).font(.system(size: 12, weight: .medium)) }
             }
             .padding(.horizontal, title == nil ? 0 : 10)
-            .frame(minWidth: 28, minHeight: 26)
-            .background(foreground.opacity(0.18), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .frame(minWidth: 30, minHeight: 30)
+            .background(ink.opacity(0.18), in: RoundedRectangle(cornerRadius: Theme.radiusBlock, style: .continuous))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(help(for: symbol))

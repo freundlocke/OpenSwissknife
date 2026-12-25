@@ -13,9 +13,16 @@ enum NotchState: Int, Comparable {
 final class NotchModel {
     var state: NotchState = .closed
     var page: NotchPage = .overview
-    /// A timebox or Pomodoro runs: the closed notch shows it in two small wings.
-    var activity = false
+    /// What runs: the closed notch shows it in wings beside the camera.
+    var activity: NotchActivity = .none
     var notchSize = CGSize(width: 200, height: 32)
+    /// Displays without a camera housing have room for content in the middle.
+    var hasCamera = true
+    /// The Today tile is pulled out sideways (two columns, the agenda narrower). Every
+    /// fresh open starts collapsed again.
+    var remindersExpanded = false
+    /// The Today tile shows its range and lists instead of the to-dos (and is pulled out).
+    var pickingLists = false
 }
 
 final class NotchPanel: NSPanel {
@@ -30,7 +37,9 @@ final class NotchPanel: NSPanel {
         hidesOnDeactivate = false
     }
 
-    override var canBecomeKey: Bool { true }
+    /// Never key: nothing in the notch takes typing, and AppKit hands the keyboard to any
+    /// window that could take it once the clipboard closes – ⌘V then went nowhere.
+    override var canBecomeKey: Bool { false }
 
     /// Finger movement in points (right / down positive), plus whether it's momentum after
     /// the fingers left. Return true when used: the event then never reaches SwiftUI.
@@ -120,6 +129,8 @@ final class NotchController {
     /// While the notch is open from the shortcut: a click anywhere else closes it again,
     /// since the pointer may never have been on it (so no exit would close it).
     private var outsideClick: Any?
+    private var screenObserver: NSObjectProtocol?
+    private var stopped = false
     /// Fires when the user opens the notch (used by the onboarding).
     var onOpen: (() -> Void)?
 
@@ -127,7 +138,7 @@ final class NotchController {
         self.calendar = calendar
         self.pomodoro = pomodoro
         self.settings = settings
-        let host = NotchHostingView(rootView: NotchView(model: model, calendar: calendar, pomodoro: pomodoro) { [weak self] in self?.close() })
+        let host = NotchHostingView(rootView: NotchView(model: model, calendar: calendar, pomodoro: pomodoro, settings: settings, show: { [weak self] in self?.show($0) }) { [weak self] in self?.close() })
         self.host = host
         host.sizingOptions = []
         host.onHover = { [weak self] inside in
@@ -148,7 +159,7 @@ final class NotchController {
         panel.orderFrontRegardless()
         observeActivity()
 
-        NotificationCenter.default.addObserver(
+        screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.layout() }
@@ -156,6 +167,20 @@ final class NotchController {
     }
 
     // MARK: - Public
+
+    /// Switched off in the settings: the window, every monitor and pending task goes. For good –
+    /// switching the notch on again makes a new controller.
+    func shutDown() {
+        stopped = true
+        for task in [collapseTask, exitTask, resizeTask] { task?.cancel() }
+        stopLeaveWatch()
+        for monitor in [scrollMonitor, outsideClick].compactMap({ $0 }) { NSEvent.removeMonitor(monitor) }
+        scrollMonitor = nil
+        outsideClick = nil
+        if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        panel.orderOut(nil)
+        panel.contentView = nil
+    }
 
     func open(byUser: Bool = false) {
         collapseTask?.cancel()
@@ -186,9 +211,23 @@ final class NotchController {
 
     /// Opens briefly (Pomodoro phase change, a timebox starting or ending), then closes
     /// unless the pointer is on it.
-    func peek() {
+    func peek(for seconds: Double = 4) {
         open()
-        scheduleCollapse(after: 4)
+        scheduleCollapse(after: seconds)
+    }
+
+    /// The last minutes of a timebox begin: one short swell and a tick, no more.
+    func nudge() {
+        Haptics.thud()
+        guard model.state == .closed, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        transition(to: .hovered)
+        scheduleCollapse(after: 1.2)
+    }
+
+    private func show(_ page: NotchPage) {
+        guard model.state == .open, page != model.page else { return }
+        transition(to: .open, page: page)
+        Haptics.tap()
     }
 
     /// Debug: a close followed by a stray hover 120 ms later, as when the pointer still
@@ -212,6 +251,15 @@ final class NotchController {
         Log.notch.info("debug scroll done: state \(String(describing: self.model.state)), page \(self.model.page.rawValue), watch \(self.leaveWatch.count)")
     }
 
+    /// Debug: pulls the Today tile out (or back in), as its › button does.
+    /// `picking`: with its range and lists open.
+    func debugExpandReminders(_ expanded: Bool, picking: Bool = false) {
+        withAnimation(NotchMetrics.expandAnimation) {
+            model.remindersExpanded = expanded
+            model.pickingLists = picking
+        }
+    }
+
     /// A timebox started or ended: switch the page if the notch is open.
     func timeboxChanged() {
         guard model.state == .open else { return }
@@ -221,8 +269,9 @@ final class NotchController {
     /// Follows timebox and Pomodoro (Observation, no polling) and resizes the closed notch
     /// for its wings.
     private func observeActivity() {
+        guard !stopped else { return }
         let active = withObservationTracking {
-            calendar.timebox != nil || pomodoro.isRunning
+            calendar.timebox != nil ? NotchActivity.timebox : pomodoro.isRunning ? .pomodoro : .none
         } onChange: { [weak self] in
             Task { @MainActor in self?.observeActivity() }
         }
@@ -371,7 +420,8 @@ final class NotchController {
         }
     }
 
-    private func transition(to state: NotchState, page: NotchPage? = nil, activity: Bool? = nil) {
+    private func transition(to state: NotchState, page: NotchPage? = nil, activity: NotchActivity? = nil) {
+        guard !stopped else { return }
         let oldState = model.state
         let oldPage = model.page
         let oldActivity = model.activity
@@ -391,6 +441,10 @@ final class NotchController {
 
         var animation = NotchMetrics.animation(from: oldState, to: state)
         if oldState == .open, state != .open { closedAt = Date() }
+        if oldState != .open, state == .open {
+            model.remindersExpanded = false
+            model.pickingLists = false
+        }
         // Hover right after a close (pointer still on the notch): keep the calm closing
         // spring, the bouncy hover spring would wobble the shape that is still shrinking.
         if oldState == .closed, state == .hovered, Date().timeIntervalSince(closedAt) < 0.6 {
@@ -424,6 +478,7 @@ final class NotchController {
     private func layout() {
         guard let screen = NotchGeometry.screen() else { return }
         model.notchSize = NotchGeometry.notchSize(on: screen)
+        model.hasCamera = screen.safeAreaInsets.top > 0
         let canvas = NotchMetrics.canvasSize(notch: model.notchSize)
         host.setFrameSize(canvas)
         setPanelFrame(NotchMetrics.panelSize(model.state, page: model.page, notch: model.notchSize, activity: model.activity))

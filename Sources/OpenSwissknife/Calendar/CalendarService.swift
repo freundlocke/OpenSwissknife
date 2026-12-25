@@ -21,6 +21,10 @@ struct AgendaItem: Identifiable, Equatable {
     var minutes: Int { max(0, Int(end.timeIntervalSince(start) / 60)) }
     var isTimebox: Bool { calendarTitle.localizedCaseInsensitiveCompare("Timebox") == .orderedSame }
 
+    /// The last stretch of a timebox, shown in red: 5 minutes, less for short blocks. Whole
+    /// minutes, since the closed notch redraws once a minute.
+    var finalStretch: TimeInterval { TimeInterval(min(5, max(1, minutes / 4)) * 60) }
+
     func isNow(_ date: Date) -> Bool { kind == .event && !isAllDay && start <= date && date < end }
 
     /// The reminder a timebox was planned from (see `CalendarService.startTimebox`).
@@ -40,6 +44,14 @@ enum TimeboxState: Equatable {
         case .running(let item), .ended(let item): item
         }
     }
+
+    /// Nearly over, or over and waiting: time to look up.
+    func isDue(at date: Date) -> Bool {
+        switch self {
+        case .running(let item): item.end.addingTimeInterval(-item.finalStretch - 1) <= date
+        case .ended: true
+        }
+    }
 }
 
 struct TodoItem: Identifiable {
@@ -47,11 +59,24 @@ struct TodoItem: Identifiable {
     let title: String
     let overdue: Bool
     let color: NSColor
+    /// Today at a time: "14:30". After today: "Sat", or "3 Jan" further out.
+    var when: String?
+}
+
+/// A list in the Reminders app, for the choice in the notch and the settings.
+struct ReminderList: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let color: NSColor
+    /// All its open to-dos, and those the settings let through (range, today's timed ones).
+    var open = 0
+    var shown = 0
 }
 
 /// Snapshot that can safely leave EventKit's background queue.
 private struct ReminderSnapshot: Sendable {
     let id: String
+    let listID: String
     let title: String
     let due: Date?
     let hasTime: Bool
@@ -68,11 +93,19 @@ final class CalendarService {
     private(set) var eventStatus = EKEventStore.authorizationStatus(for: .event)
     private(set) var reminderStatus = EKEventStore.authorizationStatus(for: .reminder)
     private(set) var hasTimeboxCalendar = false
+    private(set) var reminderLists: [ReminderList] = []
+    /// Open to-dos of the picked lists that the range leaves out (later, or without a date).
+    private(set) var todosOutOfRange = 0
     /// All-day events, shown as a slim row above the agenda.
     private(set) var allDay: [AgendaItem] = []
     private(set) var timebox: TimeboxState?
-    /// Called when a timebox starts or ends (notch peek, Pomodoro coupling).
-    @ObservationIgnored var onTimeboxChange: ((TimeboxState?) -> Void)?
+    /// Called when a timebox starts or ends (notch peek, Pomodoro coupling). `postponed`:
+    /// the user moved it to later, so its focus ends as well.
+    @ObservationIgnored var onTimeboxChange: ((TimeboxState?, _ postponed: Bool) -> Void)?
+    /// Called once when a running timebox enters its last stretch.
+    @ObservationIgnored var onTimeboxDue: (() -> Void)?
+    /// The block (and its end) that was already announced; +15 makes it news again.
+    @ObservationIgnored private var announced: (id: String, end: Date)?
     @ObservationIgnored private var boundaryTimer: Timer?
     /// How long a finished timebox keeps offering ✓ · +15.
     private static let endedGrace: TimeInterval = 15 * 60
@@ -81,18 +114,31 @@ final class CalendarService {
     var hasEventAccess: Bool { eventStatus == .fullAccess }
     var hasReminderAccess: Bool { reminderStatus == .fullAccess }
 
+    @ObservationIgnored private let settings: Settings
     @ObservationIgnored private let store = EKEventStore()
+    /// Off while the notch is switched off: no observers, no timebox wake-ups.
+    @ObservationIgnored private var running = false
+    /// Several reloads can overlap; only the latest one may write its result.
+    @ObservationIgnored private var reloads = 0
     @ObservationIgnored private var changeObserver: NSObjectProtocol?
     @ObservationIgnored private var dayObserver: NSObjectProtocol?
+
+    init(settings: Settings) {
+        self.settings = settings
+        settings.onTodosChange = { [weak self] in Task { await self?.reload() } }
+    }
 
     /// `prompt: false` on the very first launch: the onboarding asks for access
     /// with some context instead of a system dialog popping up out of nowhere.
     func start(prompt: Bool) async {
+        guard !running else { return }
+        running = true
         if prompt {
             _ = await requestAccess(to: .event)
             _ = await requestAccess(to: .reminder)
         }
         refreshStatus()
+        guard running, changeObserver == nil else { return } // switched off again meanwhile
 
         changeObserver = NotificationCenter.default.addObserver(
             forName: .EKEventStoreChanged, object: store, queue: .main
@@ -105,6 +151,17 @@ final class CalendarService {
             Task { @MainActor in await self?.reload() }
         }
         await reload()
+    }
+
+    /// The notch is switched off: nothing listens or wakes up any more.
+    func stop() {
+        running = false
+        for observer in [changeObserver, dayObserver].compactMap({ $0 }) { NotificationCenter.default.removeObserver(observer) }
+        changeObserver = nil
+        dayObserver = nil
+        boundaryTimer?.invalidate()
+        boundaryTimer = nil
+        timebox = nil
     }
 
     func refreshStatus() {
@@ -156,6 +213,8 @@ final class CalendarService {
 
     func reload() async {
         hasTimeboxCalendar = hasEventAccess && store.calendars(for: .event).contains(where: \.isTimebox)
+        reloads += 1
+        let current = reloads
         let cal = Calendar.current
         let dayStart = cal.startOfDay(for: Date())
         guard let dayEnd = cal.date(byAdding: .day, value: 1, to: dayStart) else { return }
@@ -181,30 +240,110 @@ final class CalendarService {
             }
         }
 
-        var todos: [TodoItem] = []
+        var todos: [(item: TodoItem, due: Date?)] = []
+        var lists: [ReminderList] = []
+        var outOfRange = 0
         if hasReminderAccess {
-            let predicate = store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: dayEnd, calendars: nil)
+            let calendars = store.calendars(for: .reminder)
+            lists = calendars.map { list in
+                // Two accounts can both have a "Reminders" list.
+                let twin = calendars.contains { $0.title == list.title && $0.calendarIdentifier != list.calendarIdentifier }
+                return ReminderList(
+                    id: list.calendarIdentifier, title: twin ? "\(list.title) (\(list.source?.title ?? "?"))" : list.title,
+                    color: NSColor(cgColor: list.cgColor) ?? .systemOrange
+                )
+            }
+            .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            let picked = picked(among: lists)
+            let scopeEnd = settings.todoScope.end(dayStart: dayStart)
+            // Every open one, filtered here: the lists show how many the range leaves out.
+            let predicate = store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: nil)
             for reminder in await fetchReminders(predicate) {
-                guard let due = reminder.due else { continue }
+                let due = reminder.due
+                let timedToday = due.map { reminder.hasTime && $0 >= dayStart && $0 < dayEnd } ?? false
+                let inRange = scopeEnd.map { end in due.map { $0 < end } ?? false } ?? true
+                let shown = inRange && (settings.timedTodosInList || !timedToday)
+                if let index = lists.firstIndex(where: { $0.id == reminder.listID }) {
+                    lists[index].open += 1
+                    if shown { lists[index].shown += 1 }
+                }
+                guard picked.isEmpty || picked.contains(reminder.listID) else { continue }
+                if !inRange { outOfRange += 1 }
                 let color = NSColor(
                     srgbRed: reminder.rgba[0], green: reminder.rgba[1], blue: reminder.rgba[2], alpha: 1
                 )
-                if reminder.hasTime && due >= dayStart {
+                // Today with a time: a line in the agenda, whatever the tile shows.
+                if let due, timedToday {
                     items.append(AgendaItem(
                         id: reminder.id, title: reminder.title, start: due, end: due,
                         color: color, calendarTitle: "", kind: .reminder
                     ))
-                } else {
-                    todos.append(TodoItem(id: reminder.id, title: reminder.title, overdue: due < dayStart, color: color))
                 }
+                guard shown else { continue }
+                todos.append((TodoItem(
+                    id: reminder.id, title: reminder.title, overdue: due.map { $0 < dayStart } ?? false, color: color,
+                    when: due.flatMap {
+                        // The time tells it's the one that's in the agenda, too.
+                        timedToday ? Format.time.string(from: $0) : $0 >= dayEnd ? Format.shortDay($0, from: dayStart) : nil
+                    }
+                ), due))
             }
         }
+        // A newer reload (other settings, a change in Reminders) is on its way: leave it to that.
+        guard current == reloads else { return }
 
         agenda = items.sorted { $0.start < $1.start }
         self.allDay = allDay
-        self.todos = todos.sorted { $0.overdue && !$1.overdue }
+        if reminderLists != lists { reminderLists = lists }
+        todosOutOfRange = outOfRange
+        // By date, so overdue ones come first; undated ones last, else in EventKit's order.
+        self.todos = todos.enumerated().sorted {
+            let (a, b) = ($0.element.due ?? .distantFuture, $1.element.due ?? .distantFuture)
+            return a == b ? $0.offset < $1.offset : a < b
+        }.map(\.element.item)
         updateTimebox()
         Log.calendar.debug("reload: events=\(self.hasEventAccess) reminders=\(self.hasReminderAccess) agenda=\(self.agenda.count) todos=\(self.todos.count)")
+    }
+
+    // MARK: - Lists
+
+    /// The picked lists that still exist; empty = all of them.
+    var pickedLists: Set<String> { picked(among: reminderLists) }
+
+    /// Deleted lists don't count: if none of the picked ones is left, it's all again.
+    private func picked(among lists: [ReminderList]) -> Set<String> {
+        settings.pickedReminderLists.intersection(lists.map(\.id))
+    }
+
+    func pickAllLists() { settings.pickedReminderLists = [] }
+
+    /// From "all lists", a click picks just this one; further ones join in. Picking the last
+    /// missing one (or dropping the last picked one) is "all" again, so new lists show up.
+    func toggleList(_ id: String) {
+        let picked = pickedLists.symmetricDifference([id])
+        settings.pickedReminderLists = picked.count == reminderLists.count ? [] : picked
+    }
+
+    /// Debug: how many open reminders EventKit has and what the settings make of them.
+    /// Numbers only, no titles.
+    func debugReport() async {
+        let store = store
+        let cal = Calendar.current
+        let start = cal.startOfDay(for: Date())
+        let raw = await fetchReminders(store.predicateForReminders(in: nil), openOnly: true)
+        let open = await fetchReminders(store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: nil))
+        func line(_ all: [ReminderSnapshot]) -> String {
+            let today = all.filter { $0.due.map { cal.isDate($0, inSameDayAs: start) } ?? false }
+            let overdue = all.count { $0.due.map { $0 < start } ?? false }
+            let undated = all.count { $0.due == nil }
+            let timed = today.count(where: \.hasTime)
+            return "open \(all.count) = overdue \(overdue) + today \(today.count - timed) + today timed \(timed) + later \(all.count - overdue - undated - today.count) + undated \(undated)"
+        }
+        Log.calendar.info("report: \(line(open), privacy: .public); unfiltered fetch \(raw.count); tile \(self.todos.count), out of range \(self.todosOutOfRange), agenda reminders \(self.agenda.count { $0.kind == .reminder }); range \(self.settings.todoScope.rawValue, privacy: .public), picked \(self.pickedLists.count)")
+        for (n, list) in reminderLists.enumerated() {
+            let source = store.calendar(withIdentifier: list.id)?.source.map { "\($0.sourceType.rawValue)" } ?? "?"
+            Log.calendar.info("report list \(n + 1) (source type \(source, privacy: .public)\(self.pickedLists.contains(list.id) ? ", picked" : "", privacy: .public)): \(line(open.filter { $0.listID == list.id }), privacy: .public); shown \(list.shown)")
+        }
     }
 
     /// Two-way: ticking a reminder in the notch completes it in the Reminders app.
@@ -216,19 +355,48 @@ final class CalendarService {
 
     // MARK: - Timeboxes
 
-    /// Screenshot hook: a pretend timebox ("running", "ended" or anything else for none).
-    /// Nothing is written to the calendar.
+    private static let pretendID = "debug-"
+
+    /// Screenshot hook: a pretend timebox ("running", "long" title, "soon" over, "ended" or
+    /// anything else for none). "play" runs a short one through its real wake-ups: last
+    /// stretch after 20 s, over after 80 s. Nothing is written to the calendar.
     func debugTimebox(_ mode: String) {
         let now = Date()
+        let left: TimeInterval = switch mode {
+        case "ended": -60
+        case "soon": 3 * 60
+        case "play": 80
+        default: 25 * 60
+        }
         let item = AgendaItem(
-            id: "debug", title: "Deep work: notch polish", start: now.addingTimeInterval(-20 * 60),
-            end: now.addingTimeInterval(mode == "ended" ? -60 : 25 * 60), color: Theme.accent,
+            id: Self.pretendID + "\(now.timeIntervalSince1970)",
+            title: mode == "long" ? "Finish the slides for the big spring exhibition and send them over to everybody" : "Deep work: notch polish",
+            start: now.addingTimeInterval(mode == "play" ? -160 : -20 * 60),
+            end: now.addingTimeInterval(left), color: agenda.first(where: \.isTimebox)?.color ?? Theme.accent,
             calendarTitle: "Timebox", kind: .event
         )
+        if mode == "play" {
+            agenda.append(item)
+            return updateTimebox()
+        }
         timebox = switch mode {
-        case "running": .running(item)
+        case "running", "long", "soon": .running(item)
         case "ended": .ended(item)
         default: nil
+        }
+    }
+
+    /// Debug: pretend reminders for today (layout tests). Nothing is written to Reminders,
+    /// and the next reload brings the real ones back.
+    func debugTodos(_ count: Int) {
+        let titles = [
+            "Reply to the landlord", "Book train tickets for the weekend trip", "Pick up parcel",
+            "Send invoice", "Water the plants", "Call mum back", "Renew passport photos",
+            "Review the poster draft", "Buy oat milk", "Cancel the gym trial", "Plan Sunday hike",
+            "Back up the laptop",
+        ]
+        todos = (0..<count).map {
+            TodoItem(id: "debug-\($0)", title: titles[$0 % titles.count], overdue: $0 < 2, color: Theme.accent)
         }
     }
 
@@ -264,7 +432,7 @@ final class CalendarService {
             try? store.save(event, span: .thisEvent, commit: true)
         }
         if let reminderID = item.linkedReminderID { complete(reminderID: reminderID) }
-        timebox = nil
+        clearTimebox(postponed: false)
         Task { await reload() }
     }
 
@@ -282,6 +450,7 @@ final class CalendarService {
     /// length, a running one ends now and the time it had left moves. Returns the new start.
     @discardableResult
     func moveTimebox(_ item: AgendaItem, to target: MoveTarget) -> Date? {
+        guard !item.id.hasPrefix(Self.pretendID) else { return nil } // would write a real event
         guard hasEventAccess, let calendar = store.calendars(for: .event).first(where: \.isTimebox) else { return nil }
         let now = Date()
         let running = item.isNow(now)
@@ -325,9 +494,18 @@ final class CalendarService {
             Log.calendar.error("timebox not moved: \(error.localizedDescription, privacy: .public)")
             return nil
         }
-        timebox = nil
+        clearTimebox(postponed: true)
         Task { await reload() }
         return start
+    }
+
+    /// ✓ and →: the block is over for now. Says so right away: the reload that follows
+    /// finds no timebox either and stays quiet, so the Pomodoro kept running and the notch
+    /// stayed on the focus page.
+    private func clearTimebox(postponed: Bool) {
+        guard timebox != nil else { return }
+        timebox = nil
+        onTimeboxChange?(nil, postponed)
     }
 
     /// First gap of `length` between `from` and `until` that no (busy, timed) event covers,
@@ -374,6 +552,7 @@ final class CalendarService {
     /// Works out the timebox state and schedules one wake-up for the next change
     /// (a block starting or ending). No ticking.
     private func updateTimebox() {
+        guard running else { return } // the settings reload too while the notch is off
         let now = Date()
         let old = timebox
         var new: TimeboxState?
@@ -386,7 +565,7 @@ final class CalendarService {
         }
         timebox = new
 
-        var boundaries = agenda.filter(\.isTimebox).flatMap { [$0.start, $0.end] }
+        var boundaries = agenda.filter(\.isTimebox).flatMap { [$0.start, $0.end.addingTimeInterval(-$0.finalStretch), $0.end] }
         if case .ended(let item) = new { boundaries.append(item.end.addingTimeInterval(Self.endedGrace)) }
         boundaryTimer?.invalidate()
         if let next = boundaries.filter({ $0 > now }).min() {
@@ -399,7 +578,12 @@ final class CalendarService {
         }
         if new != old {
             Log.calendar.debug("timebox: \(String(describing: new.map(\.item.title)), privacy: .private)")
-            onTimeboxChange?(new)
+            onTimeboxChange?(new, false)
+        }
+        if case .running(let item) = new, new?.isDue(at: now) == true, announced?.id != item.id || announced?.end != item.end {
+            announced = (item.id, item.end)
+            Log.calendar.debug("timebox: last stretch")
+            onTimeboxDue?()
         }
     }
 
@@ -418,15 +602,16 @@ final class CalendarService {
         }
     }
 
-    private func fetchReminders(_ predicate: NSPredicate) async -> [ReminderSnapshot] {
+    private func fetchReminders(_ predicate: NSPredicate, openOnly: Bool = false) async -> [ReminderSnapshot] {
         await withCheckedContinuation { continuation in
             // @Sendable: EventKit calls this on a background queue. Without it the closure
             // inherits the main actor and Swift traps at runtime.
             store.fetchReminders(matching: predicate) { @Sendable reminders in
-                let snapshots = (reminders ?? []).map { reminder -> ReminderSnapshot in
+                let snapshots = (reminders ?? []).filter { !openOnly || !$0.isCompleted }.map { reminder -> ReminderSnapshot in
                     let components = reminder.dueDateComponents
                     return ReminderSnapshot(
                         id: reminder.calendarItemIdentifier,
+                        listID: reminder.calendar?.calendarIdentifier ?? "",
                         title: reminder.title ?? "",
                         due: components.flatMap { Calendar.current.date(from: $0) },
                         hasTime: components?.hour != nil,
