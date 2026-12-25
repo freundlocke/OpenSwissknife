@@ -19,7 +19,7 @@ enum ToolRunner {
         switch action {
         case .shelf:
             shelf.add(urls)
-            Toast.shared.done(Outcome(title: "Parked on the shelf", detail: "It waits in the clipboard's Shelf tab for 24 hours"))
+            Toast.shared.done(Outcome(title: urls.count > 1 ? "\(urls.count) files parked as a stack" : "Parked on the shelf", detail: "It waits in the clipboard's Shelf tab for 24 hours"))
         case .airDrop:
             AirDropPresenter.send(urls)
         case .copyPath:
@@ -73,10 +73,7 @@ enum ToolRunner {
                 background("Resizing", files) { saved(try urls.map { try Processing.resizeImage($0, option) }, "Resized") }
             }
         case .compressImage:
-            background("Compressing", files) {
-                let results = try urls.map(Processing.compressImage)
-                return compressed(results)
-            }
+            ToolWindows.compress(files)
         case .crop, .edit:
             ToolWindows.editor(for: urls[0], cropFirst: tool == .crop)
         case .removeBackground:

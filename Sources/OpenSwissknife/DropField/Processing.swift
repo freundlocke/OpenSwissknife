@@ -17,6 +17,42 @@ struct ToolError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+/// Settings of the Compress window for images, remembered for next time.
+struct CompressOptions: Codable, Equatable, Sendable {
+    enum Format: String, Codable, CaseIterable, Sendable {
+        case auto, jpg, heic, avif
+
+        var label: String { self == .auto ? "Auto" : rawValue.uppercased() }
+
+        /// What this Mac can write (AVIF needs a recent macOS).
+        static var available: [Format] {
+            allCases.filter {
+                switch $0 {
+                case .auto, .jpg: true
+                case .heic: OutputFormat.writableImageTypes.contains(UTType.heic.identifier)
+                case .avif: OutputFormat.writableImageTypes.contains("public.avif")
+                }
+            }
+        }
+    }
+
+    var quality = 0.6
+    var format = Format.auto
+    /// Longest side in pixels; 0 keeps the size.
+    var maxPixel = 0
+    var stripMetadata = false
+
+    static let sizes = [0, 3840, 2560, 1920, 1280]
+
+    @MainActor static var last: CompressOptions {
+        get {
+            UserDefaults.standard.data(forKey: "compressOptions")
+                .flatMap { try? JSONDecoder().decode(CompressOptions.self, from: $0) } ?? CompressOptions()
+        }
+        set { UserDefaults.standard.set(try? JSONEncoder().encode(newValue), forKey: "compressOptions") }
+    }
+}
+
 // MARK: - Output paths
 
 enum OutputPath {
@@ -209,24 +245,53 @@ enum Processing {
         return output
     }
 
-    /// Re-encodes lossy: JPEG and HEIC stay what they are, PNGs become JPEG (or HEIC
-    /// when they have transparency).
-    static func compressImage(_ url: URL) throws -> (url: URL, before: Int64, after: Int64) {
+    /// Re-encodes lossy with the options from the Compress window. Auto: JPEG and HEIC
+    /// stay what they are, everything else becomes JPEG (HEIC when it has transparency).
+    /// Returns the encoded file without writing it, so the window can show the result.
+    static func compressedImage(_ url: URL, _ options: CompressOptions) throws -> (data: Data, type: UTType) {
         let source = try source(url)
         let props = properties(source)
         let alpha = props[kCGImagePropertyHasAlpha] as? Bool == true
         let own = UTType(CGImageSourceGetType(source) as String? ?? "")
-        let (type, quality): (UTType, Double) =
-            own == .jpeg ? (.jpeg, 0.6)
-            : own == .heic ? (.heic, 0.55)
-            : alpha ? (.heic, 0.6) : (.jpeg, 0.7)
-        let output = OutputPath.url(for: url, suffix: "compressed", ext: ext(type))
-        guard let destination = CGImageDestinationCreateWithURL(output as CFURL, type.identifier as CFString, 1, nil) else {
-            throw ToolError("This Mac can't write that format.")
+        let type: UTType = switch options.format {
+        case .auto: own == .jpeg ? .jpeg : own == .heic ? .heic : alpha ? .heic : .jpeg
+        case .jpg: .jpeg
+        case .heic: .heic
+        case .avif: UTType("public.avif") ?? .heic
         }
-        CGImageDestinationAddImageFromSource(destination, source, 0, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else { throw ToolError("Couldn't save \(output.lastPathComponent).") }
-        return (output, fileSize(url), fileSize(output))
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil) else {
+            throw ToolError("This Mac can't write \(ext(type).uppercased()).")
+        }
+        let size = pixelSize(props)
+        let shrink = options.maxPixel > 0 && max(size.width, size.height) > options.maxPixel
+        let orientation = props[kCGImagePropertyOrientation] as? Int ?? 1
+        var meta: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: options.quality]
+        if shrink || (alpha && type == .jpeg) {
+            // New pixels: scaled (and upright), flattened onto white for JPEG.
+            var image = try orientedImage(url, maxPixel: shrink ? options.maxPixel : nil)
+            if alpha && type == .jpeg { image = try flattened(image) }
+            if !options.stripMetadata { meta.merge(upright(props)) { new, _ in new } }
+            CGImageDestinationAddImage(destination, image, meta as CFDictionary)
+        } else {
+            // Straight from the source: keeps orientation (and metadata unless stripped).
+            if options.stripMetadata {
+                meta[kCGImagePropertyGPSDictionary] = kCFNull
+                meta[kCGImagePropertyExifDictionary] = kCFNull
+                meta[kCGImagePropertyIPTCDictionary] = kCFNull
+                meta[kCGImagePropertyTIFFDictionary] = [kCGImagePropertyTIFFOrientation: orientation]
+            }
+            CGImageDestinationAddImageFromSource(destination, source, 0, meta as CFDictionary)
+        }
+        guard CGImageDestinationFinalize(destination) else { throw ToolError("Couldn't compress \(url.lastPathComponent).") }
+        return (data as Data, type)
+    }
+
+    static func compressImage(_ url: URL, _ options: CompressOptions) throws -> (url: URL, before: Int64, after: Int64) {
+        let (data, type) = try compressedImage(url, options)
+        let output = OutputPath.url(for: url, suffix: "compressed", ext: ext(type))
+        try data.write(to: output, options: .atomic)
+        return (output, fileSize(url), Int64(data.count))
     }
 
     static func removeBackground(_ url: URL) throws -> URL {

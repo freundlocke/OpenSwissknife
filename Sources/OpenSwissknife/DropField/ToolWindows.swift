@@ -52,6 +52,12 @@ enum ToolWindows {
         }
     }
 
+    static func compress(_ files: DraggedFiles) {
+        present("Compress", size: NSSize(width: 640, height: 660)) { close in
+            CompressSheet(files: files, close: close)
+        }
+    }
+
     static func editor(for url: URL, cropFirst: Bool) {
         guard let preview = try? Processing.orientedImage(url, maxPixel: 1600) else {
             Toast.shared.failed("Can't read \(url.lastPathComponent) as an image.")
@@ -337,21 +343,223 @@ private struct MetadataSheet: View {
     }
 }
 
-// MARK: - Image editor
+// MARK: - Compress
 
-private enum Aspect: String, CaseIterable, Identifiable {
-    case free = "Free", square = "1:1", fourThree = "4:3", threeTwo = "3:2", sixteenNine = "16:9"
-    var id: Self { self }
+/// Quality, format, size and metadata, with the real result of the first image: its new
+/// file size and how it looks (fitted, or 1:1 from the middle to judge the artefacts).
+private struct CompressSheet: View {
+    let files: DraggedFiles
+    let close: () -> Void
 
-    var ratio: CGFloat? {
-        switch self {
-        case .free: nil
-        case .square: 1
-        case .fourThree: 4 / 3
-        case .threeTwo: 3 / 2
-        case .sixteenNine: 16 / 9
+    @State private var options = CompressOptions.last
+    @State private var result: CompressPreview?
+    @State private var working = false
+    @State private var zoomed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SheetHeader(
+                title: "Compress",
+                detail: files.count > 1 ? "\(files.summary) – the preview shows the first one." : files.summary
+            )
+            preview
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Theme.tile, in: RoundedRectangle(cornerRadius: Theme.radiusTile, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.radiusTile, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 10) {
+                row("Quality") {
+                    HStack(spacing: 10) {
+                        Text("Smaller").foregroundStyle(Theme.textSecondary)
+                        Slider(value: $options.quality, in: 0.2...0.95).controlSize(.small)
+                        Text("Sharper").foregroundStyle(Theme.textSecondary)
+                        Text("\(Int((options.quality * 100).rounded())) %")
+                            .monospacedDigit()
+                            .frame(width: 40, alignment: .trailing)
+                    }
+                    .font(.system(size: 12))
+                }
+                row("Format") {
+                    PillPicker(selection: $options.format, options: CompressOptions.Format.available, label: \.label)
+                        .help("Auto keeps JPEG and HEIC, everything else becomes JPEG (HEIC if it's see-through).")
+                }
+                row("Size") {
+                    PillPicker(selection: $options.maxPixel, options: CompressOptions.sizes) { $0 == 0 ? "Keep" : "\($0) px" }
+                        .help("Longest side – smaller images are left as they are.")
+                }
+                row("Metadata") {
+                    SwitchRow(title: "Remove camera and location data", titleSize: 13, isOn: $options.stripMetadata)
+                }
+            }
+            .padding(.vertical, 16)
+
+            HStack {
+                sizeLabel
+                Spacer()
+                Button("Cancel", action: close).buttonStyle(.pill).keyboardShortcut(.cancelAction)
+                Button(files.count > 1 ? "Compress \(files.count)" : "Compress", action: compress)
+                    .buttonStyle(.pillProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .sheetPadding()
+        .task(id: options) { await estimate() }
+    }
+
+    private var preview: some View {
+        ZStack {
+            if let result {
+                let image = zoomed ? result.detail : result.fitted
+                if let image, zoomed {
+                    // One image pixel per screen pixel.
+                    Image(decorative: image, scale: NSScreen.main?.backingScaleFactor ?? 2)
+                } else if let image {
+                    Image(decorative: image, scale: 1)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .padding(14)
+                }
+            } else if !working {
+                Text("No preview for this one – compressing still works.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.textSecondary)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .overlay(alignment: .topTrailing) {
+            HStack(spacing: 8) {
+                if working { ProgressView().controlSize(.small) }
+                PillPicker(selection: $zoomed, options: [false, true]) { $0 ? "1:1" : "Fit" }
+                    .help("1:1 shows the middle of the image pixel for pixel, to judge the quality.")
+            }
+            .padding(8)
         }
     }
+
+    @ViewBuilder private var sizeLabel: some View {
+        if let result {
+            let saved = result.before > 0 ? Int((1 - Double(result.after) / Double(result.before)) * 100) : 0
+            HStack(spacing: 6) {
+                Text("\(Self.bytes(result.before)) → \(Self.bytes(result.after))")
+                    .font(.system(size: 13, weight: .medium).monospacedDigit())
+                Text(saved > 0 ? "−\(saved) %" : "not smaller – try less quality")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(saved > 0 ? Theme.accentColor : Theme.textSecondary)
+            }
+            .contentTransition(.numericText())
+            .animation(.snappy(duration: 0.2), value: result.after)
+        }
+    }
+
+    private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 12) {
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.textSecondary)
+                .frame(width: 64, alignment: .leading)
+            content()
+        }
+        .frame(minHeight: 30)
+    }
+
+    /// Encodes the first image with the current options, a moment after the last change.
+    private func estimate() async {
+        try? await Task.sleep(for: .milliseconds(180))
+        guard !Task.isCancelled else { return }
+        working = true
+        let url = files.urls[0]
+        let options = options
+        let preview = await Task.detached(priority: .userInitiated) { CompressPreview.make(url, options) }.value
+        guard !Task.isCancelled else { return }
+        withAnimation(.easeOut(duration: 0.15)) {
+            result = preview
+            working = false
+        }
+    }
+
+    private func compress() {
+        let options = options
+        CompressOptions.last = options
+        let urls = files.urls
+        close()
+        ToolRunner.background("Compressing", files) {
+            ToolRunner.compressed(try urls.map { try Processing.compressImage($0, options) })
+        }
+    }
+
+    private static func bytes(_ count: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
+    }
+}
+
+/// The compressed first image: sizes, a fitted preview and a 1:1 cut from its middle.
+private struct CompressPreview: @unchecked Sendable {
+    let before: Int64
+    let after: Int64
+    let fitted: CGImage?
+    let detail: CGImage?
+
+    static func make(_ url: URL, _ options: CompressOptions) -> CompressPreview? {
+        guard let (data, _) = try? Processing.compressedImage(url, options),
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        func upright(_ maxPixel: Int?) -> CGImage? {
+            var options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+            ]
+            if let maxPixel { options[kCGImageSourceThumbnailMaxPixelSize] = maxPixel }
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }
+        let size = Processing.pixelSize(Processing.properties(source))
+        let full = upright(max(size.width, size.height, 1))
+        let detail = full.flatMap { image -> CGImage? in
+            let w = min(image.width, 1400), h = min(image.height, 900)
+            return image.cropping(to: CGRect(x: (image.width - w) / 2, y: (image.height - h) / 2, width: w, height: h))
+        }
+        return CompressPreview(before: Processing.fileSize(url), after: Int64(data.count), fitted: upright(1400), detail: detail)
+    }
+}
+
+// MARK: - Image editor
+
+private enum Aspect: CaseIterable {
+    case free, original, square, fourThree, threeTwo, sixteenNine
+
+    /// Width : height of the landscape version; nil for free, the image's own for original.
+    var wide: (CGFloat, CGFloat)? {
+        switch self {
+        case .free, .original: nil
+        case .square: (1, 1)
+        case .fourThree: (4, 3)
+        case .threeTwo: (3, 2)
+        case .sixteenNine: (16, 9)
+        }
+    }
+
+    /// "4:3", or "3:4" upright.
+    func label(_ orientation: CropOrientation) -> String {
+        switch self {
+        case .free: return "Free"
+        case .original: return "Original"
+        default:
+            guard let (w, h) = wide else { return "" }
+            let (a, b) = orientation == .landscape ? (w, h) : (h, w)
+            return "\(Int(a)):\(Int(b))"
+        }
+    }
+
+    /// Square and free have no orientation to pick.
+    var hasOrientation: Bool { self != .free && self != .square }
+}
+
+private enum CropOrientation: CaseIterable {
+    case landscape, portrait
+
+    var label: String { self == .landscape ? "Landscape" : "Portrait" }
+    var flipped: Self { self == .landscape ? .portrait : .landscape }
+
+    init(_ size: CGSize) { self = size.width >= size.height ? .landscape : .portrait }
 }
 
 /// Crop, rotate, flip and colour. Works on a 1600 px preview; saving applies the same
@@ -365,6 +573,7 @@ private struct ImageEditor: View {
     @State private var edit = ImageEdit()
     @State private var crop = CGRect(x: 0, y: 0, width: 1, height: 1)
     @State private var aspect: Aspect = .free
+    @State private var orientation: CropOrientation = .landscape
     @State private var shown: NSImage?
     @State private var drag: (mode: DragMode, start: CGRect)?
 
@@ -384,12 +593,11 @@ private struct ImageEditor: View {
                 .background(Theme.tile, in: RoundedRectangle(cornerRadius: Theme.radiusTile, style: .continuous))
 
             HStack(spacing: Theme.gap) {
-                Picker("Ratio", selection: $aspect) {
-                    ForEach(Aspect.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 280)
+                PillPicker(selection: $aspect, options: Aspect.allCases) { $0.label(orientation) }
+                PillPicker(selection: $orientation, options: CropOrientation.allCases, label: \.label)
+                    .opacity(aspect.hasOrientation ? 1 : 0.35)
+                    .disabled(!aspect.hasOrientation)
+                    .help("Landscape or portrait – for the ratio on the left")
                 Spacer()
                 iconButton("rotate.left", "Rotate left") { rotate(-1) }
                 iconButton("rotate.right", "Rotate right") { rotate(1) }
@@ -410,6 +618,7 @@ private struct ImageEditor: View {
                     edit = ImageEdit()
                     aspect = .free
                     crop = CGRect(x: 0, y: 0, width: 1, height: 1)
+                    orientation = CropOrientation(displaySize)
                 }
                 .buttonStyle(.pill)
                 Spacer()
@@ -418,9 +627,17 @@ private struct ImageEditor: View {
             }
         }
         .sheetPadding()
-        .onAppear(perform: render)
+        .onAppear {
+            orientation = CropOrientation(displaySize)
+            render()
+        }
         .onChange(of: edit) { render() }
-        .onChange(of: aspect) { fitAspect() }
+        .onChange(of: aspect) {
+            // "Original" means the image's own shape, upright or not.
+            if aspect == .original { orientation = CropOrientation(displaySize) }
+            fitAspect()
+        }
+        .onChange(of: orientation) { fitAspect() }
     }
 
     // MARK: Canvas
@@ -517,7 +734,7 @@ private struct ImageEditor: View {
             var point = CGPoint(x: min(max(moved.x + dx, 0), 1), y: min(max(moved.y + dy, 0), 1))
             var w = max(abs(point.x - anchor.x), 0.04)
             var h = max(abs(point.y - anchor.y), 0.04)
-            if let ratio = aspect.ratio {
+            if let ratio {
                 // Normalised height for the ratio, limited by the room towards the edge.
                 h = w * displaySize.width / (displaySize.height * ratio)
                 let roomY = corner < 2 ? anchor.y : 1 - anchor.y
@@ -543,12 +760,28 @@ private struct ImageEditor: View {
     private func rotate(_ turns: Int) {
         edit.quarterTurns = (edit.quarterTurns + turns + 4) % 4
         crop = CGRect(x: 0, y: 0, width: 1, height: 1)
+        // The crop turns with the image.
+        orientation = orientation.flipped
         fitAspect()
+    }
+
+    /// Width / height of the crop, nil when free.
+    private var ratio: CGFloat? {
+        let base: CGFloat
+        switch aspect {
+        case .free: return nil
+        case .original: base = displaySize.width / max(displaySize.height, 1)
+        default:
+            guard let (w, h) = aspect.wide else { return nil }
+            base = w / h
+        }
+        let wide = max(base, 1 / base)
+        return orientation == .landscape ? wide : 1 / wide
     }
 
     /// Largest centred crop with the chosen ratio.
     private func fitAspect() {
-        guard let ratio = aspect.ratio else { return }
+        guard let ratio else { return }
         let imageRatio = displaySize.width / displaySize.height
         let w = imageRatio > ratio ? ratio / imageRatio : 1
         let h = imageRatio > ratio ? 1 : imageRatio / ratio

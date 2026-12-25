@@ -25,9 +25,8 @@ final class FieldModel {
 /// Geometry shared by the view (drawing) and the controller (window size, hit testing).
 /// Origin top left, like SwiftUI; the drop view is flipped to match.
 enum FieldLayout {
-    /// Transparent room around the glass for its soft, feathered edge.
+    /// Transparent room around the glass for its soft shadow.
     static let margin: CGFloat = 26
-    static let feather: CGFloat = 14
     static let inset = Theme.inset
     static let gap = Theme.gap
     static let tile = CGSize(width: 100, height: 84)
@@ -175,8 +174,8 @@ struct DropFieldView: View {
 
         ZStack(alignment: .topLeading) {
             FieldGlass()
-                .frame(width: field.width + FieldLayout.feather * 2, height: field.height + FieldLayout.feather * 2)
-                .offset(x: field.minX - FieldLayout.feather, y: field.minY - FieldLayout.feather)
+                .frame(width: field.width, height: field.height)
+                .offset(x: field.minX, y: field.minY)
 
             ForEach(FieldLayout.mainTiles(content.rows), id: \.item.id) { tile in
                 let rect = tile.rect
@@ -226,18 +225,40 @@ struct DropFieldView: View {
     }
 }
 
-/// Blur + tint whose edge fades out softly instead of ending in a hard line.
+/// Blur + tint with a crisp edge and a faint rim of light, over a soft shadow that is
+/// drawn only outside the outline (a plain shadow would darken the see-through glass).
 private struct FieldGlass: View {
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.radiusOuter, style: .continuous)
         ZStack {
             VisualEffectView()
             Color(nsColor: Theme.glassTint)
         }
-        .mask {
-            RoundedRectangle(cornerRadius: Theme.radiusOuter, style: .continuous)
-                .padding(FieldLayout.feather)
-                .blur(radius: FieldLayout.feather * 0.75)
+        .clipShape(shape)
+        .overlay {
+            shape.strokeBorder(
+                LinearGradient(colors: [.white.opacity(0.22), .white.opacity(0.08)], startPoint: .top, endPoint: .bottom),
+                lineWidth: 1
+            )
         }
+        .background {
+            shape
+                .fill(.black)
+                .shadow(color: Theme.notchShadow, radius: 12, y: 6)
+                .mask { OutsideOf(cornerRadius: Theme.radiusOuter).fill(style: FillStyle(eoFill: true)) }
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+/// Everything around a rounded rectangle (even-odd), for shadows that stay outside it.
+private struct OutsideOf: Shape {
+    let cornerRadius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path(rect.insetBy(dx: -60, dy: -60))
+        path.addRoundedRect(in: rect, cornerSize: CGSize(width: cornerRadius, height: cornerRadius), style: .continuous)
+        return path
     }
 }
 

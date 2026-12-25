@@ -210,8 +210,10 @@ struct FieldArrangement: Equatable, Sendable {
 
 // MARK: - Advanced tools
 
+/// The catalogue order is the default order behind the › (`ToolOrder.standard`): the
+/// tools for the dragged kind come before Convert, so Compress sits close to the grid.
 enum ToolGroup: String, CaseIterable, Identifiable {
-    case files, convert, image, pdf, video, audio
+    case files, image, pdf, video, audio, convert
 
     var id: Self { self }
 
@@ -246,7 +248,7 @@ enum DropTool: String, CaseIterable, Identifiable, Sendable {
     // Convert
     case convertImages, convertPDF, convertVideo, convertAudio, convertDocuments, combinePDF
     // Images
-    case resize, compressImage, crop, edit, removeBackground, addBackground, redact, annotate, imageMetadata, readQR, imageText
+    case compressImage, resize, crop, edit, removeBackground, addBackground, redact, annotate, imageMetadata, readQR, imageText
     // PDF
     case compressPDF, pdfMetadata, pdfText, splitPDF, pdfPages
     // Video
@@ -260,7 +262,7 @@ enum DropTool: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .copy, .move, .terminal: .files
         case .convertImages, .convertPDF, .convertVideo, .convertAudio, .convertDocuments, .combinePDF: .convert
-        case .resize, .compressImage, .crop, .edit, .removeBackground, .addBackground, .redact, .annotate,
+        case .compressImage, .resize, .crop, .edit, .removeBackground, .addBackground, .redact, .annotate,
              .imageMetadata, .readQR, .imageText: .image
         case .compressPDF, .pdfMetadata, .pdfText, .splitPDF, .pdfPages: .pdf
         case .compressVideo, .muteVideo, .rotateVideo, .speedVideo, .trimVideo, .mergeVideo: .video
@@ -320,7 +322,7 @@ enum DropTool: String, CaseIterable, Identifiable, Sendable {
         case .convertDocuments: "Word, RTF, text, HTML or ODT – or a PDF."
         case .combinePDF: "Several images or PDFs become one PDF."
         case .resize: "Percent or longest side in pixels."
-        case .compressImage: "Smaller file, barely visible difference."
+        case .compressImage: "Quality, format and size – you pick, it shows the result."
         case .crop: "Free or in a fixed ratio."
         case .edit: "Rotate, flip, brightness, contrast, saturation."
         case .removeBackground: "Cuts out the subject, on-device."
@@ -418,6 +420,63 @@ enum DropTool: String, CaseIterable, Identifiable, Sendable {
         case .mergeAudio: files.count > 1 && files.only(.audio)
         }
     }
+}
+
+// MARK: - Advanced order
+
+/// Order behind the ›: the groups (each starts a new block of columns) and the tools in
+/// each. Switched-off tools keep their place, so switching one back on puts it where it was.
+struct ToolOrder: Equatable {
+    private(set) var groups: [ToolGroup]
+    private var order: [ToolGroup: [DropTool]]
+
+    static let standard = ToolOrder(groups: ToolGroup.allCases, order: [:])
+
+    private init(groups: [ToolGroup], order: [ToolGroup: [DropTool]]) {
+        self.groups = groups
+        self.order = order
+    }
+
+    /// Stored as one list per group: the group's raw value, then its tools. Groups and tools
+    /// an update adds join at the end (of the list, of their group).
+    init(stored: [[String]]?) {
+        guard let stored else { self = .standard; return }
+        var groups: [ToolGroup] = []
+        var order: [ToolGroup: [DropTool]] = [:]
+        for list in stored {
+            guard let first = list.first, let group = ToolGroup(rawValue: first), !groups.contains(group) else { continue }
+            groups.append(group)
+            var tools: [DropTool] = []
+            for tool in list.dropFirst().compactMap(DropTool.init(rawValue:)) where tool.group == group && !tools.contains(tool) {
+                tools.append(tool)
+            }
+            order[group] = tools + group.tools.filter { !tools.contains($0) }
+        }
+        self.init(groups: groups + ToolGroup.allCases.filter { !groups.contains($0) }, order: order)
+    }
+
+    var raw: [[String]] { groups.map { [$0.rawValue] + tools(in: $0).map(\.rawValue) } }
+
+    func tools(in group: ToolGroup) -> [DropTool] { order[group] ?? group.tools }
+
+    /// `tool` takes the place of `target` (nil: the end of its group).
+    mutating func place(_ tool: DropTool, at target: DropTool?) {
+        var list = tools(in: tool.group)
+        guard let from = list.firstIndex(of: tool), target != tool else { return }
+        let to = target.flatMap { list.firstIndex(of: $0) } ?? list.count - 1
+        list.remove(at: from)
+        list.insert(tool, at: to)
+        order[tool.group] = list
+    }
+
+    /// `group` takes the place of `target`.
+    mutating func place(_ group: ToolGroup, at target: ToolGroup) {
+        guard let from = groups.firstIndex(of: group), let to = groups.firstIndex(of: target), from != to else { return }
+        groups.remove(at: from)
+        groups.insert(group, at: to)
+    }
+
+    static func == (lhs: ToolOrder, rhs: ToolOrder) -> Bool { lhs.raw == rhs.raw }
 }
 
 // MARK: - Output formats
@@ -532,31 +591,27 @@ struct FieldContent: Equatable {
     @MainActor
     static func make(for files: DraggedFiles, settings: Settings) -> FieldContent {
         let arrangement = settings.fieldArrangement
-        let rows = arrangement.rows.map { $0.map { $0.item(for: files) } }
+        // Without the clipboard there's no Shelf tab, so files parked there would be lost
+        // from sight. If the shelf was the only tile, AirDrop stands in.
+        var slots = arrangement.rows
+        if !settings.isOn(.clipboard) {
+            slots = slots.map { $0.filter { $0 != .shelf } }
+            if slots.joined().isEmpty { slots = [[.airDrop], []] }
+        }
+        let rows = slots.map { $0.map { $0.item(for: files) } }
         // A Files tool on a big tile isn't offered again behind the ›.
         let onTiles = Set(arrangement.all.compactMap(\.tool))
 
-        func tools(_ group: ToolGroup) -> [FieldItem] {
-            group.tools
-                .filter { !$0.isConverter && !onTiles.contains($0) && settings.isEnabled($0) && $0.applies(to: files) }
-                .map { FieldItem(action: .tool($0), label: $0.label, symbol: $0.symbol) }
-        }
-
-        var groups: [[FieldItem]] = []
-        groups.append(tools(.files))
-
-        var convert: [FieldItem] = []
-        if let converter = ToolGroup.convert.tools.first(where: { $0.isConverter && $0.applies(to: files) }),
-           settings.isEnabled(converter) {
-            convert = OutputFormat.targets(for: files).map {
-                FieldItem(action: .convert($0), label: "Convert", glyph: $0.label)
-            }
-        }
-        convert += tools(.convert)
-        groups.append(convert)
-
-        for group in [ToolGroup.image, .pdf, .video, .audio] {
-            groups.append(tools(group))
+        // In the order from Settings; a converter turns into one tile per target format.
+        let order = settings.toolOrder
+        let groups: [[FieldItem]] = order.groups.map { group in
+            order.tools(in: group)
+                .filter { !onTiles.contains($0) && settings.isEnabled($0) && $0.applies(to: files) }
+                .flatMap { tool -> [FieldItem] in
+                    tool.isConverter
+                        ? OutputFormat.targets(for: files).map { FieldItem(action: .convert($0), label: "Convert", glyph: $0.label) }
+                        : [FieldItem(action: .tool(tool), label: tool.label, symbol: tool.symbol)]
+                }
         }
         return FieldContent(rows: rows, groups: groups.filter { !$0.isEmpty })
     }
