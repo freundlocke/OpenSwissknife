@@ -55,11 +55,16 @@ enum TimeboxState: Equatable {
 }
 
 struct TodoItem: Identifiable {
+    /// When it's due, in the order of the list.
+    enum Group: String {
+        case overdue = "Overdue", today = "Today", later = "Later", undated = "No date"
+    }
+
     let id: String
     let title: String
-    let overdue: Bool
+    let group: Group
     let color: NSColor
-    /// Today at a time: "14:30". After today: "Sat", or "3 Jan" further out.
+    /// Today at a time: "14:30". Any other day: "Sat", or "3 Jan" further away.
     var when: String?
 }
 
@@ -281,10 +286,13 @@ final class CalendarService {
                 }
                 guard shown else { continue }
                 todos.append((TodoItem(
-                    id: reminder.id, title: reminder.title, overdue: due.map { $0 < dayStart } ?? false, color: color,
+                    id: reminder.id, title: reminder.title,
+                    group: due.map { $0 < dayStart ? .overdue : $0 < dayEnd ? .today : .later } ?? .undated,
+                    color: color,
                     when: due.flatMap {
                         // The time tells it's the one that's in the agenda, too.
-                        timedToday ? Format.time.string(from: $0) : $0 >= dayEnd ? Format.shortDay($0, from: dayStart) : nil
+                        if timedToday { return Format.time.string(from: $0) }
+                        return $0 >= dayStart && $0 < dayEnd ? nil : Format.shortDay($0, from: dayStart)
                     }
                 ), due))
             }
@@ -395,8 +403,14 @@ final class CalendarService {
             "Review the poster draft", "Buy oat milk", "Cancel the gym trial", "Plan Sunday hike",
             "Back up the laptop",
         ]
-        todos = (0..<count).map {
-            TodoItem(id: "debug-\($0)", title: titles[$0 % titles.count], overdue: $0 < 2, color: Theme.accent)
+        todos = (0..<count).map { index in
+            let (group, when): (TodoItem.Group, String?) = switch index {
+            case ..<2: (.overdue, index == 0 ? "12 Dec" : "Fri")
+            case ..<5: (.today, index == 3 ? "14:30" : nil)
+            case ..<7: (.later, "Sat")
+            default: (.undated, nil)
+            }
+            return TodoItem(id: "debug-\(index)", title: titles[index % titles.count], group: group, color: Theme.accent, when: when)
         }
     }
 
