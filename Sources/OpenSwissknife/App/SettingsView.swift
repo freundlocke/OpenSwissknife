@@ -154,51 +154,44 @@ struct SettingsView: View {
 
     // MARK: Tab bar
 
-    /// Segments 4 pt inside the bar, so their corners are 4 pt tighter (like the clipboard's).
+    /// One tile per tab, so it's clear which switch belongs to which tool.
     private var tabBar: some View {
-        HStack(spacing: 2) {
+        let shape = RoundedRectangle(cornerRadius: Theme.radiusTile, style: .continuous)
+        return HStack(spacing: Theme.gap) {
             ForEach(SettingsTab.allCases) { item in
                 let selected = item == tab
                 let off = item.tool.map { !settings.isOn($0) } ?? false
-                HStack(spacing: 7) {
-                    if let tool = item.tool {
-                        ToolIcon(tool: tool, size: 20).opacity(off ? 0.4 : 1)
-                    } else {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 13, weight: .medium))
-                            .frame(width: 20, height: 20)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 0) {
+                        if let tool = item.tool {
+                            ToolIcon(tool: tool, size: 24).opacity(off ? 0.4 : 1)
+                            Spacer(minLength: 0)
+                            Toggle(item.rawValue, isOn: isOn(tool))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                                .help(off ? "Switch it on" : "Switch it off")
+                        } else {
+                            Image(systemName: "gearshape")
+                                .font(.system(size: 17, weight: .medium))
+                                .frame(width: 24, height: 24)
+                        }
                     }
                     Text(item.rawValue).font(.system(size: 13, weight: .medium))
                         .lineLimit(1)
-                        .fixedSize()
                         .opacity(off ? 0.55 : 1)
-                    if let tool = item.tool {
-                        Spacer(minLength: 0)
-                        Toggle(item.rawValue, isOn: isOn(tool))
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .controlSize(.mini)
-                            .help(off ? "Switch it on" : "Switch it off")
-                    }
                 }
-                .padding(.horizontal, 10)
-                // The tools share what General leaves: they need room for their switch.
-                .frame(maxWidth: item.tool == nil ? nil : .infinity)
-                .frame(height: 36)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .foregroundStyle(selected ? Theme.onSelection : Theme.text)
                 .background {
-                    if selected {
-                        RoundedRectangle(cornerRadius: Theme.radiusSegment, style: .continuous)
-                            .fill(Theme.selection)
-                            .matchedGeometryEffect(id: "tab", in: tabs)
-                    }
+                    if selected { shape.fill(Theme.selection).matchedGeometryEffect(id: "tab", in: tabs) }
                 }
-                .contentShape(Rectangle())
+                .background(Theme.tile, in: shape)
+                .contentShape(shape)
                 .onTapGesture { withAnimation(.snappy(duration: 0.25)) { tab = item } }
             }
         }
-        .padding(4)
-        .background(Theme.tile, in: RoundedRectangle(cornerRadius: Theme.radiusTile, style: .continuous))
     }
 
     private func isOn(_ tool: ToolIcon.Tool) -> Binding<Bool> {

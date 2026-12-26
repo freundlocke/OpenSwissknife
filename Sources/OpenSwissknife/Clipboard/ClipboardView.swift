@@ -26,11 +26,10 @@ struct ClipboardView: View {
                         .font(.system(size: 17))
                         .focused($searchFocused)
                 }
-                .padding(.horizontal, Theme.tilePadding)
+                .padding(.horizontal, 18)
                 .frame(width: 360, height: Self.barHeight)
-                .background(Theme.tile, in: tileShape)
+                .background(Theme.tile, in: Capsule())
 
-                // Segments sit 4 pt inside the tile, so their corners are 4 pt tighter.
                 HStack(spacing: 2) {
                     ForEach(Board.allCases) { board in
                         let selected = board == model.board
@@ -48,16 +47,16 @@ struct ClipboardView: View {
                             }
                         }
                             .font(.system(size: 13, weight: .medium))
-                            .padding(.horizontal, 14)
+                            .padding(.horizontal, 16)
                             .frame(height: Self.barHeight - 8)
                             .foregroundStyle(selected ? Theme.onSelection : Theme.text)
-                            .background(selected ? Theme.selection : .clear, in: RoundedRectangle(cornerRadius: Theme.radiusSegment, style: .continuous))
-                            .contentShape(Rectangle())
+                            .background(selected ? Theme.selection : .clear, in: Capsule())
+                            .contentShape(Capsule())
                             .onTapGesture { model.board = board; model.selection = 0 }
                     }
                 }
                 .padding(4)
-                .background(Theme.tile, in: tileShape)
+                .background(Theme.tile, in: Capsule())
                 .animation(.snappy(duration: 0.22), value: model.board)
 
                 Spacer()

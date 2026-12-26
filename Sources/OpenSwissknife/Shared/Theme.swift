@@ -63,8 +63,6 @@ enum Theme {
     static let radiusTile: CGFloat = 16
     static let radiusOuter: CGFloat = radiusTile + inset // 26
     static let radiusBlock: CGFloat = 10
-    /// Segments inside a tile with `gap`-ish padding (tabs).
-    static let radiusSegment: CGFloat = radiusTile - 4
 
     // Calendar colours come live from EventKit; these derive fill and text from them.
     static func calendarFill(_ base: NSColor) -> Color {
@@ -207,9 +205,9 @@ enum Format {
         return f
     }()
 
-    /// A day after today: the weekday within a week, else the date.
+    /// Another day than today: the weekday within a week (either way), else the date.
     static func shortDay(_ date: Date, from today: Date) -> String {
-        date.timeIntervalSince(today) < 7 * 86400 ? weekday.string(from: date) : dayMonth.string(from: date)
+        (-6 * 86400..<7 * 86400).contains(date.timeIntervalSince(today)) ? weekday.string(from: date) : dayMonth.string(from: date)
     }
 
     private static let weekday = english("EEE")
