@@ -2,6 +2,18 @@
 
 What changed in each version of OpenSwissknife. The newest is on top.
 
+## 1.2.1 – 26 Dec 2026
+
+### General
+- **Room to breathe:** the tabs in the settings are now four separate tiles, each with its own switch in the corner. No more guessing which switch belongs to what.
+
+### Notch
+- **To-dos take the stage:** pulled out, your reminders now fill the calendar's spot, too, so longer titles fit. The calendar steps aside and comes back when you push them in again.
+- **Tidier to-dos:** titles get the room now, the big number is a small one, and the mystery red dots are gone. Instead you read "3 overdue" on top, and pulled out you get neat groups – Overdue, Today, Later, No date – with the day behind each to-do.
+
+### Clipboard
+- **Pill time:** search, History and Shelf are properly round now.
+
 ## 1.2.0 – 25 Dec 2026
 
 ### General
